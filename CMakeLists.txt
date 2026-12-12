@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.24)
-project(arcangel CXX)
+project(arcane CXX)
 
-# ArcAngel: Inkling 2 Mini inference engine for Intel Arc Battlemage (Xe2) cards, SYCL on Level Zero.
+# Arcane: Intel Arc SYCL inference engine (built cleanly on top of ArcAngel).
 # Configure with the oneAPI compiler (install.sh does this for you):
 #   source /opt/intel/oneapi/setvars.sh
 #   cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release -DINK_AOT_TARGETS=bmg_g21
@@ -94,5 +94,8 @@ add_executable(bench-prefill tools/bench_prefill.cpp)
 target_link_libraries(bench-prefill PRIVATE inkcore)
 
 # C API for the serving layer
+add_library(arcane SHARED src/capi.cpp)
+target_link_libraries(arcane PRIVATE inkcore)
+
 add_library(inkling SHARED src/capi.cpp)
 target_link_libraries(inkling PRIVATE inkcore)
