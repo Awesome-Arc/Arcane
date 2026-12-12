@@ -478,6 +478,7 @@ Model::Model(sycl::queue & q, const GgufFile & f, bool repack) : q_(q) {
 Model::~Model() {
     q_.wait();
     for (void * p : allocs_) sycl::free(p, q_);
+    drain_on_teardown(q_);
 }
 
 }  // namespace ink

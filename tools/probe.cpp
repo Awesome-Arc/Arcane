@@ -63,8 +63,10 @@ int main(int argc, char ** argv) {
 
         sycl::queue q = ink::make_queue();
         const ink::DeviceInfo d = ink::describe(q.get_device());
-        std::printf("device: %s [%s], %u compute units, sub-groups {%s}\n", d.name.c_str(), d.backend.c_str(),
-                    d.compute_units, d.sub_group_sizes.c_str());
+        std::printf("device: %s [%s], %u compute units (%u Xe cores), sub-groups {%s}\n", d.name.c_str(), d.backend.c_str(),
+                    d.compute_units, d.xe_cores, d.sub_group_sizes.c_str());
+        std::printf("  tier: %s, drm=%s, pci=0x%04x, 2d_block_io=%s\n", ink::arc_tier_name(d.tier),
+                    d.drm_driver.c_str(), d.pci_device_id, d.has_2d_block_io ? "yes" : "no");
         std::printf("  memory %.2f GiB total, %s free, max single allocation %.2f GiB\n", gib(d.total_bytes),
                     d.free_bytes ? (std::to_string(gib(d.free_bytes)).substr(0, 5) + " GiB").c_str() : "unknown",
                     gib(d.max_alloc_bytes));
@@ -72,14 +74,17 @@ int main(int argc, char ** argv) {
             std::printf("  weights fit with %.2f GiB left for KV, drafter and scratch\n", gib(d.free_bytes) - gib(total));
         }
 
-        // smoke test: 64 MiB round trip through the GPU
+        // smoke test: 64 MiB round trip + 2 MiB VRAM alias self-test + big_fill_zero
         const size_t n = 16u << 20;
         float * dev = sycl::malloc_device<float>(n, q);
+        ink::check_vram_aliasing(q, dev, n * sizeof(float));
+        ink::big_fill_zero(q, dev, n * sizeof(float));
         q.fill(dev, 1.5f, n).wait();
         float check = 0;
         q.memcpy(&check, dev + n - 1, sizeof(float)).wait();
         sycl::free(dev, q);
-        std::printf("smoke test: %s\n", check == 1.5f ? "ok" : "FAILED");
+        ink::drain_on_teardown(q);
+        std::printf("smoke test: %s (alias + big_fill_zero ok)\n", check == 1.5f ? "ok" : "FAILED");
         return check == 1.5f ? 0 : 1;
     } catch (const std::exception & e) {
         std::fprintf(stderr, "error: %s\n", e.what());

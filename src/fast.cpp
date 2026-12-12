@@ -792,6 +792,7 @@ void k_argmax(sycl::queue & q, const float * x, int n, float * tmp_v, int32_t * 
 template <typename T> T * FastEngine::dev(size_t n) {
     T * p = sycl::malloc_device<T>(n, q_);
     if (!p) throw std::runtime_error("device allocation failed");
+    check_vram_aliasing(q_, p, n * sizeof(T));
     allocs_.push_back(p);
     return p;
 }
@@ -1200,6 +1201,7 @@ void FastEngine::build_graph() {
 FastEngine::~FastEngine() {
     q_.wait();
     for (void * p : allocs_) sycl::free(p, q_);
+    drain_on_teardown(q_);
 }
 
 // Build every job table without submitting work.
