@@ -77,8 +77,9 @@ template <class F> void dispatch_type(uint32_t t, F && f) {
 #define INK_T(x) \
     case q::x: f(TypeTag<q::x>{}); return;
     switch (t) {
-        INK_T(F32) INK_T(F16) INK_T(BF16) INK_T(Q5_0) INK_T(Q8_0) INK_T(Q4_K) INK_T(Q5_K) INK_T(Q6_K) INK_T(IQ2_XXS)
-        INK_T(IQ2_XS) INK_T(IQ3_XXS) INK_T(IQ1_S) INK_T(IQ2_S) INK_T(IQ4_XS) INK_T(MXFP4) INK_T(NVFP4) INK_T(Q2_0)
+        INK_T(F32) INK_T(F16) INK_T(BF16) INK_T(Q4_0) INK_T(Q5_0) INK_T(Q8_0) INK_T(Q3_K) INK_T(Q4_K) INK_T(Q5_K)
+        INK_T(Q6_K) INK_T(IQ2_XXS) INK_T(IQ2_XS) INK_T(IQ3_XXS) INK_T(IQ1_S) INK_T(IQ4_NL) INK_T(IQ3_S) INK_T(IQ2_S)
+        INK_T(IQ4_XS) INK_T(MXFP4) INK_T(NVFP4) INK_T(Q2_0)
         INK_T(Q5_0R) INK_T(Q8_0R) INK_T(Q6_KR) INK_T(Q4_KR) INK_T(Q5_KR) INK_T(IQ2_XXSR) INK_T(IQ2_XSR) INK_T(IQ1_SR) INK_T(IQ2_SR)
         INK_T(NVFP4R) INK_T(Q2_0R)
     }
@@ -93,6 +94,7 @@ template <uint32_t T> constexpr int grid64() {
     else if constexpr (T == q::IQ2_S) return 1024;
     else if constexpr (T == q::IQ1_S) return 2048;
     else if constexpr (T == q::IQ3_XXS) return 128;  // 256 x uint32
+    else if constexpr (T == q::IQ3_S) return 256;    // 512 x uint32
     else return 1;
 }
 template <uint32_t T> constexpr bool uses_ksigns() { return T == q::IQ2_XXS || T == q::IQ2_XS || T == q::IQ3_XXS; }
@@ -106,6 +108,10 @@ template <uint32_t T> inline q::Tabs stage(const sycl::nd_item<1> & it, uint64_t
             uint32_t * g32 = (uint32_t *) g;
             for (int i = l; i < 256; i += n) g32[i] = tables::iq3xxs_grid[i];
             tb.iq3xxs = g32;
+        } else if constexpr (T == q::IQ3_S) {
+            uint32_t * g32 = (uint32_t *) g;
+            for (int i = l; i < 512; i += n) g32[i] = tables::iq3s_grid[i];
+            tb.iq3s = g32;
         } else {
             const uint64_t * src = T == q::IQ2_XXS ? tables::iq2xxs_grid : T == q::IQ2_XS ? tables::iq2xs_grid
                                  : T == q::IQ2_S   ? tables::iq2s_grid

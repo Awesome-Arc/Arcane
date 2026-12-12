@@ -10,7 +10,7 @@ import re
 import sys
 from pathlib import Path
 
-WANTED = ["kmask_iq2xs", "ksigns_iq2xs", "iq2xxs_grid", "iq2xs_grid", "iq2s_grid", "iq3xxs_grid",
+WANTED = ["kmask_iq2xs", "ksigns_iq2xs", "iq2xxs_grid", "iq2xs_grid", "iq2s_grid", "iq3xxs_grid", "iq3s_grid",
           "kvalues_iq4nl", "kvalues_fp4", "iq1s_grid"]
 SIZES = {"NGRID_IQ1S": 2048}
 

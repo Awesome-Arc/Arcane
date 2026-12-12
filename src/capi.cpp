@@ -4,24 +4,133 @@
 #include "device.h"
 #include "dflash2.h"
 #include "dspark.h"
+#include "engine_base.h"
 #include "fast.h"
 #include "gguf_file.h"
 #include "model.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
+
+namespace ink {
+
+namespace {
+
+class InklingEngineAdapter final : public EngineBase {
+public:
+    InklingEngineAdapter(sycl::queue & q, const GgufFile & file, int n_ctx, int prompt_chunk, int kv_bits) {
+        model_ = std::make_unique<Model>(q, file, true);
+        if (prompt_chunk > 0) {
+            eng_ = std::make_unique<FastEngine>(q, *model_, n_ctx, true, prompt_chunk, kv_bits);
+        } else {
+            // auto: the largest prompt chunk whose buffers fit the free VRAM (bigger chunks read the prompt faster)
+            for (int c : {1024, 512, 256, 128}) {
+                try {
+                    eng_ = std::make_unique<FastEngine>(q, *model_, n_ctx, true, c, kv_bits);
+                    break;
+                } catch (const std::exception &) {
+                    if (c == 128) throw;
+                }
+            }
+        }
+    }
+
+    const char * arch_name() const override { return "inkling"; }
+    int n_vocab() const override { return eng_->hp().n_vocab; }
+    int prefill_chunk() const override { return eng_->prefill_chunk(); }
+    int n_ctx() const override { return eng_->n_ctx(); }
+    int kv_bits() const override { return eng_->kv_bits(); }
+
+    const std::vector<float> & prefill(const std::vector<int> & tokens, int pos0) override {
+        return eng_->prefill(tokens, pos0);
+    }
+    const std::vector<float> & step(int token, int pos) override { return eng_->step(token, pos); }
+    int step_argmax(int token, int pos) override { return eng_->step_argmax(token, pos); }
+    int step_sample(int token, int pos, float temp, uint64_t seed) override {
+        return eng_->step_sample(token, pos, temp, seed);
+    }
+
+    const std::vector<float> & verify(const std::vector<int> & tokens, int pos0) override {
+        return eng_->verify(tokens, pos0);
+    }
+    std::vector<int32_t> verify_argmax(const std::vector<int> & tokens, int pos0) override {
+        return eng_->verify_argmax(tokens, pos0);
+    }
+    std::array<int, 2> verify_sample(const std::vector<int> & tokens, int pos0, float temp, uint64_t seed) override {
+        return eng_->verify_sample(tokens, pos0, temp, seed);
+    }
+    const std::vector<float> & draft(int token, int pos, int n_pass) override {
+        return eng_->draft(token, pos, n_pass);
+    }
+    void commit(int keep) override { eng_->commit(keep); }
+
+    int save(int id, int pos) override {
+        eng_->save(snaps_[id], pos);
+        return 0;
+    }
+    int restore(int id) override {
+        auto it = snaps_.find(id);
+        if (it == snaps_.end() || it->second.pos < 0) return -1;
+        eng_->restore(it->second);
+        return it->second.pos;
+    }
+    int stash(int src, int dst) override {
+        auto it = snaps_.find(src);
+        if (it == snaps_.end() || it->second.pos < 0) return -1;
+        FastEngine::Snapshot tmp;
+        eng_->stash(tmp, it->second);
+        snaps_[dst] = std::move(tmp);
+        return 0;
+    }
+    int drop(int id) override {
+        snaps_.erase(id);
+        return 0;
+    }
+
+    Model * inkling_model() override { return model_.get(); }
+    FastEngine * inkling_engine() override { return eng_.get(); }
+    bool has_zero_snapshot(int id) const override {
+        auto it = snaps_.find(id);
+        return it != snaps_.end() && it->second.pos == 0;
+    }
+    std::vector<int> zero_snapshot_ids() const {
+        std::vector<int> ids;
+        for (const auto & [id, snap] : snaps_)
+            if (snap.pos == 0) ids.push_back(id);
+        return ids;
+    }
+
+private:
+    std::unique_ptr<Model> model_;
+    std::unique_ptr<FastEngine> eng_;
+    std::map<int, FastEngine::Snapshot> snaps_;
+};
+
+}  // namespace
+
+std::unique_ptr<EngineBase> open_engine_for_gguf(sycl::queue & q, const GgufFile & file, int n_ctx, int prompt_chunk, int kv_bits) {
+    const GgufValue * arch_v = file.find("general.architecture");
+    const std::string arch = (arch_v && arch_v->kind == GgufValue::STRING) ? arch_v->s : "";
+    if (arch.empty() || arch.rfind("inkling", 0) == 0) {
+        return std::make_unique<InklingEngineAdapter>(q, file, n_ctx, prompt_chunk, kv_bits);
+    }
+    throw std::runtime_error("arcane: unsupported general.architecture='" + arch + "' (supported: inkling*)");
+}
+
+}  // namespace ink
 
 namespace {
 
 struct Handle {
     std::unique_ptr<ink::GgufFile> file;
     sycl::queue q;
-    std::unique_ptr<ink::Model> model;
-    std::unique_ptr<ink::FastEngine> eng;
-    std::map<int, ink::FastEngine::Snapshot> snaps;
+    std::unique_ptr<ink::EngineBase> eng;
+    std::vector<int> snap_ids;  // tracked for drafter zero-snapshot sync
     std::unique_ptr<ink::GgufFile> dspark_file;
     std::unique_ptr<ink::DsparkModel> dspark_model;
     std::unique_ptr<ink::DsparkEngine> dspark;
@@ -67,20 +176,7 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
         auto h = std::make_unique<Handle>();
         h->file = std::make_unique<ink::GgufFile>(path);
         h->q = ink::make_queue();
-        h->model = std::make_unique<ink::Model>(h->q, *h->file, true);
-        if (prompt_chunk > 0) {
-            h->eng = std::make_unique<ink::FastEngine>(h->q, *h->model, n_ctx, true, prompt_chunk, kv_bits);
-        } else {
-            // auto: the largest prompt chunk whose buffers fit the free VRAM (bigger chunks read the prompt faster)
-            for (int c : {1024, 512, 256, 128}) {
-                try {
-                    h->eng = std::make_unique<ink::FastEngine>(h->q, *h->model, n_ctx, true, c, kv_bits);
-                    break;
-                } catch (const std::exception & e) {
-                    if (c == 128) throw;
-                }
-            }
-        }
+        h->eng = ink::open_engine_for_gguf(h->q, *h->file, n_ctx, prompt_chunk, kv_bits);
         return h.release();
     } catch (const std::exception & e) {
         g_error = e.what();
@@ -90,8 +186,9 @@ void * ink_open(const char * path, int n_ctx, int prompt_chunk, int kv_bits) {
 
 void ink_close(void * hp) { delete (Handle *) hp; }
 
-int ink_n_vocab(void * hp) { return ((Handle *) hp)->eng->hp().n_vocab; }
+int ink_n_vocab(void * hp) { return ((Handle *) hp)->eng->n_vocab(); }
 int ink_chunk(void * hp) { return ((Handle *) hp)->eng->prefill_chunk(); }
+const char * ink_arch(void * hp) { return ((Handle *) hp)->eng->arch_name(); }
 
 // Speculative decoding: run n tokens (<= 16) from pos0, logits after each of them into logits[n][vocab]; then
 // ink_commit(keep) to keep the first `keep` (decoding continues at pos0 + keep).
@@ -134,15 +231,17 @@ int ink_commit(void * hp, int keep) {
 int ink_dspark_open(void * hp, const char * path) {
     return guarded([&] {
         auto * h = (Handle *) hp;
+        auto * m = h->eng->inkling_model();
+        auto * fe = h->eng->inkling_engine();
+        if (!m || !fe) throw std::runtime_error("DSpark requires an Inkling target model");
         h->dspark_file = std::make_unique<ink::GgufFile>(path);
-        h->dspark_model = std::make_unique<ink::DsparkModel>(h->q, *h->dspark_file, *h->model);
-        h->dspark = std::make_unique<ink::DsparkEngine>(h->q, *h->model, *h->dspark_model,
-                                                        h->eng->n_ctx(), h->eng->kv_bits());
-        h->eng->enable_taps([d = h->dspark.get()](const float * feats, int cap, int n, int pos0, int) {
+        h->dspark_model = std::make_unique<ink::DsparkModel>(h->q, *h->dspark_file, *m);
+        h->dspark = std::make_unique<ink::DsparkEngine>(h->q, *m, *h->dspark_model, fe->n_ctx(), fe->kv_bits());
+        fe->enable_taps([d = h->dspark.get()](const float * feats, int cap, int n, int pos0, int) {
             d->inject(feats, cap, n, pos0);
         });
-        for (const auto & [id, snap] : h->snaps)
-            if (snap.pos == 0) h->dspark->save(h->dspark_snaps[id], 0);
+        for (int id : h->snap_ids)
+            if (h->eng->has_zero_snapshot(id)) h->dspark->save(h->dspark_snaps[id], 0);
         return 0;
     });
 }
@@ -150,7 +249,8 @@ int ink_dspark_open(void * hp, const char * path) {
 int ink_dspark_inject(void * hp, int n, int pos0) {
     return guarded([&] {
         auto * h = (Handle *) hp;
-        if (h->dspark) h->dspark->inject(h->eng->tap_feats(), h->eng->tap_cap(), n, pos0);
+        auto * fe = h->eng->inkling_engine();
+        if (h->dspark && fe) h->dspark->inject(fe->tap_feats(), fe->tap_cap(), n, pos0);
         return 0;
     });
 }
@@ -231,19 +331,22 @@ int ink_dflash2_open(void * hp, const char * dir) {
     return guarded([&] {
         auto * h = (Handle *) hp;
         if (h->dspark) throw std::runtime_error("DFlash2 and DSpark cannot both be open");
+        auto * m = h->eng->inkling_model();
+        auto * fe = h->eng->inkling_engine();
+        if (!m || !fe) throw std::runtime_error("DFlash2 requires an Inkling target model");
         try {
-            h->dflash2_model = std::make_unique<ink::Dflash2Model>(h->q, dir, *h->model);
-            h->dflash2 = std::make_unique<ink::Dflash2Engine>(h->q, *h->model, *h->dflash2_model);
+            h->dflash2_model = std::make_unique<ink::Dflash2Model>(h->q, dir, *m);
+            h->dflash2 = std::make_unique<ink::Dflash2Engine>(h->q, *m, *h->dflash2_model);
         } catch (...) {  // leave the engine as it was (no drafter), e.g. when it does not fit in VRAM
             h->dflash2.reset();
             h->dflash2_model.reset();
             throw;
         }
-        h->eng->enable_taps([d = h->dflash2.get()](const float * feats, int cap, int n, int pos0, int end) {
+        fe->enable_taps([d = h->dflash2.get()](const float * feats, int cap, int n, int pos0, int end) {
             if (pos0 + n + d->hp().window + 64 > end) d->inject(feats, cap, n, pos0);  // older chunks are outside its window
         });
-        for (const auto & [id, snap] : h->snaps)
-            if (snap.pos == 0) h->dflash2->save(h->dflash2_snaps[id], 0);
+        for (int id : h->snap_ids)
+            if (h->eng->has_zero_snapshot(id)) h->dflash2->save(h->dflash2_snaps[id], 0);
         return (int) (h->dflash2_model->weight_bytes >> 20);
     });
 }
@@ -252,7 +355,8 @@ int ink_dflash2_open(void * hp, const char * dir) {
 int ink_dflash2_inject(void * hp, int n, int pos0) {
     return guarded([&] {
         auto * h = (Handle *) hp;
-        if (h->dflash2) h->dflash2->inject(h->eng->tap_feats(), h->eng->tap_cap(), n, pos0);
+        auto * fe = h->eng->inkling_engine();
+        if (h->dflash2 && fe) h->dflash2->inject(fe->tap_feats(), fe->tap_cap(), n, pos0);
         return 0;
     });
 }
@@ -275,7 +379,8 @@ int ink_dflash2_draft(void * hp, int32_t last_tok, int pos, int max_k, const int
 int ink_save(void * hp, int id, int pos) {
     return guarded([&] {
         auto * h = (Handle *) hp;
-        h->eng->save(h->snaps[id], pos);
+        h->eng->save(id, pos);
+        if (std::find(h->snap_ids.begin(), h->snap_ids.end(), id) == h->snap_ids.end()) h->snap_ids.push_back(id);
         if (h->dspark) h->dspark->save(h->dspark_snaps[id], pos);
         if (h->dflash2) h->dflash2->save(h->dflash2_snaps[id], pos);
         return 0;
@@ -286,9 +391,8 @@ int ink_save(void * hp, int id, int pos) {
 int ink_restore(void * hp, int id) {
     return guarded([&] {
         auto * h = (Handle *) hp;
-        auto it = h->snaps.find(id);
-        if (it == h->snaps.end() || it->second.pos < 0) return -1;
-        h->eng->restore(it->second);
+        const int pos = h->eng->restore(id);
+        if (pos < 0) return -1;
         if (h->dspark) {
             auto dit = h->dspark_snaps.find(id);
             if (dit != h->dspark_snaps.end() && dit->second.pos >= 0) h->dspark->restore(dit->second);
@@ -297,7 +401,7 @@ int ink_restore(void * hp, int id) {
             auto dit = h->dflash2_snaps.find(id);
             if (dit != h->dflash2_snaps.end() && dit->second.pos >= 0) h->dflash2->restore(dit->second);
         }
-        return it->second.pos;
+        return pos;
     });
 }
 
@@ -305,11 +409,8 @@ int ink_restore(void * hp, int id) {
 int ink_stash(void * hp, int src, int dst) {
     return guarded([&] {
         auto * h = (Handle *) hp;
-        auto it = h->snaps.find(src);
-        if (it == h->snaps.end() || it->second.pos < 0) return -1;
-        ink::FastEngine::Snapshot tmp;
-        h->eng->stash(tmp, it->second);
-        h->snaps[dst] = std::move(tmp);
+        if (h->eng->stash(src, dst) < 0) return -1;
+        if (std::find(h->snap_ids.begin(), h->snap_ids.end(), dst) == h->snap_ids.end()) h->snap_ids.push_back(dst);
         if (h->dspark) {
             auto dit = h->dspark_snaps.find(src);
             if (dit != h->dspark_snaps.end() && dit->second.pos >= 0) {
@@ -329,7 +430,8 @@ int ink_stash(void * hp, int src, int dst) {
 int ink_drop(void * hp, int id) {
     return guarded([&] {
         auto * h = (Handle *) hp;
-        h->snaps.erase(id);
+        h->eng->drop(id);
+        h->snap_ids.erase(std::remove(h->snap_ids.begin(), h->snap_ids.end(), id), h->snap_ids.end());
         h->dspark_snaps.erase(id);
         h->dflash2_snaps.erase(id);
         return 0;

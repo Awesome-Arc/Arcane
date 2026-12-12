@@ -13,8 +13,9 @@
 namespace ink::q {
 
 enum Type : uint32_t {
-    F32 = 0, F16 = 1, Q5_0 = 6, Q8_0 = 8, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17,
-    IQ3_XXS = 18, IQ1_S = 19, IQ2_S = 22, IQ4_XS = 23, BF16 = 30, MXFP4 = 39, NVFP4 = 40, Q2_0 = 42,
+    F32 = 0, F16 = 1, Q4_0 = 2, Q5_0 = 6, Q8_0 = 8, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16,
+    IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ4_NL = 20, IQ3_S = 21, IQ2_S = 22, IQ4_XS = 23, BF16 = 30, MXFP4 = 39,
+    NVFP4 = 40, Q2_0 = 42,
     // repacked layouts (kernel formats, never in a file): values in one aligned plane, scales in another
     Q5_0R = 1006,    // low nibbles (16B/32); qh u32 (4B/32); f16 d (2B/32)
     Q8_0R = 1008,
@@ -72,8 +73,10 @@ constexpr BlockShape shape(uint32_t t) {
         case F32: return {1, 4};
         case F16: return {1, 2};
         case BF16: return {1, 2};
+        case Q4_0: return {32, 18};
         case Q5_0: return {32, 22};
         case Q8_0: return {32, 34};
+        case Q3_K: return {256, 110};
         case Q4_K: return {256, 144};
         case Q5_K: return {256, 176};
         case Q6_K: return {256, 210};
@@ -81,6 +84,8 @@ constexpr BlockShape shape(uint32_t t) {
         case IQ2_XS: return {256, 74};
         case IQ3_XXS: return {256, 98};
         case IQ1_S: return {256, 50};
+        case IQ4_NL: return {32, 18};
+        case IQ3_S: return {256, 110};
         case IQ2_S: return {256, 82};
         case IQ4_XS: return {256, 136};
         case MXFP4: return {32, 17};
@@ -108,6 +113,7 @@ struct Tabs {
     const uint64_t * iq2xs = tables::iq2xs_grid;
     const uint64_t * iq2s = tables::iq2s_grid;
     const uint32_t * iq3xxs = tables::iq3xxs_grid;
+    const uint32_t * iq3s = tables::iq3s_grid;
     const uint64_t * iq1s = tables::iq1s_grid;
     const uint8_t * ksigns = tables::ksigns_iq2xs;
 };
@@ -121,6 +127,15 @@ inline void decode32f(uint32_t type, const uint8_t * b, int chunk, Out && out, c
     using tables::kvalues_iq4nl;
     using tables::kvalues_fp4;
     switch (type) {
+        case Q4_0: {  // d, qs[16]
+            const float d = f16(b);
+            const uint8_t * qs = b + 2;
+            for (int j = 0; j < 16; ++j) {
+                out(j + 0, (float) ((int) (qs[j] & 0x0F) - 8) * d);
+                out(j + 16, (float) ((int) (qs[j] >> 4) - 8) * d);
+            }
+            break;
+        }
         case Q5_0: {  // d, qh[4], qs[16]
             const float d = f16(b);
             const uint32_t qh = rd32(b + 2);
@@ -136,6 +151,30 @@ inline void decode32f(uint32_t type, const uint8_t * b, int chunk, Out && out, c
         case Q8_0: {
             const float d = f16(b);
             for (int j = 0; j < 32; ++j) out(j, (float) (int8_t) b[2 + j] * d);
+            break;
+        }
+        case Q3_K: {  // hmask[32], qs[64], scales[12], d
+            uint32_t aux[4];
+            aux[0] = rd32(b + 96);
+            aux[1] = rd32(b + 100);
+            const uint32_t tmp = rd32(b + 104);
+            const uint32_t kmask1 = 0x03030303u, kmask2 = 0x0f0f0f0fu;
+            aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+            aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+            aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+            aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+            const float d_all = f16(b + 108);
+            const int is0 = 2 * chunk, is1 = is0 + 1;
+            const float dl0 = d_all * (float) ((int) ((aux[is0 / 4] >> (8 * (is0 % 4))) & 0xFF) - 32);
+            const float dl1 = d_all * (float) ((int) ((aux[is1 / 4] >> (8 * (is1 % 4))) & 0xFF) - 32);
+            const uint8_t * hm = b;
+            const uint8_t * q = b + 32 + 32 * (chunk / 4);
+            const int shift = 2 * (chunk % 4);
+            const uint8_t m = (uint8_t) (1u << chunk);
+            for (int l = 0; l < 16; ++l) {
+                out(l + 0, dl0 * (float) ((int) ((q[l + 0] >> shift) & 3) - ((hm[l + 0] & m) ? 0 : 4)));
+                out(l + 16, dl1 * (float) ((int) ((q[l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4)));
+            }
             break;
         }
         case Q4_K: {  // d, dmin, scales[12], qs[128]
@@ -247,6 +286,32 @@ inline void decode32f(uint32_t type, const uint8_t * b, int chunk, Out && out, c
             for (int l = 0; l < 4; ++l) {
                 const uint64_t grid = T.iq1s[qs[l] | (((qh >> (3 * l)) & 7) << 8)];
                 for (int j = 0; j < 8; ++j) out(8 * l + j, dl * ((float) (int8_t) byte_of(grid, j) + delta));
+            }
+            break;
+        }
+        case IQ4_NL: {  // d, qs[16]
+            const float d = f16(b);
+            const uint8_t * qs = b + 2;
+            for (int j = 0; j < 16; ++j) {
+                out(j + 0, d * (float) kvalues_iq4nl[qs[j] & 0x0F]);
+                out(j + 16, d * (float) kvalues_iq4nl[qs[j] >> 4]);
+            }
+            break;
+        }
+        case IQ3_S: {  // d, qs[64], qh[8], signs[32], scales[4]
+            const float d = f16(b);
+            const uint8_t sc = b[106 + chunk / 2];
+            const float db = d * (float) (1 + 2 * ((chunk & 1) ? (sc >> 4) : (sc & 0x0F)));
+            const uint8_t * qs = b + 2 + 8 * chunk;
+            const uint8_t qh = b[66 + chunk];
+            const uint8_t * signs = b + 74 + 4 * chunk;
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t g1 = T.iq3s[qs[2 * l + 0] | (((uint32_t) qh << (8 - 2 * l)) & 256u)];
+                const uint32_t g2 = T.iq3s[qs[2 * l + 1] | (((uint32_t) qh << (7 - 2 * l)) & 256u)];
+                for (int j = 0; j < 4; ++j) {
+                    out(8 * l + j + 0, db * (float) byte_of(g1, j) * (signs[l] & kmask_iq2xs[j + 0] ? -1.f : 1.f));
+                    out(8 * l + j + 4, db * (float) byte_of(g2, j) * (signs[l] & kmask_iq2xs[j + 4] ? -1.f : 1.f));
+                }
             }
             break;
         }

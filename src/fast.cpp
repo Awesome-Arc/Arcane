@@ -832,9 +832,11 @@ std::vector<MvGroup> FastEngine::plan_mv(const std::vector<MvJob> & js) {
 namespace {
 const char * type_name(uint32_t t) {
     switch (t) {
-        case q::F32: return "F32"; case q::F16: return "F16"; case q::BF16: return "BF16"; case q::Q5_0: return "Q5_0"; case q::Q8_0: return "Q8_0";
+        case q::F32: return "F32"; case q::F16: return "F16"; case q::BF16: return "BF16"; case q::Q4_0: return "Q4_0";
+        case q::Q5_0: return "Q5_0"; case q::Q8_0: return "Q8_0"; case q::Q3_K: return "Q3_K";
         case q::Q4_K: return "Q4_K"; case q::Q5_K: return "Q5_K"; case q::Q6_K: return "Q6_K"; case q::IQ2_XXS: return "IQ2_XXS";
-        case q::IQ2_XS: return "IQ2_XS"; case q::IQ3_XXS: return "IQ3_XXS"; case q::IQ1_S: return "IQ1_S"; case q::IQ2_S: return "IQ2_S";
+        case q::IQ2_XS: return "IQ2_XS"; case q::IQ3_XXS: return "IQ3_XXS"; case q::IQ1_S: return "IQ1_S";
+        case q::IQ4_NL: return "IQ4_NL"; case q::IQ3_S: return "IQ3_S"; case q::IQ2_S: return "IQ2_S";
         case q::IQ4_XS: return "IQ4_XS"; case q::MXFP4: return "MXFP4"; case q::NVFP4: return "NVFP4"; case q::Q2_0: return "Q2_0";
         case q::Q5_0R: return "Q5_0R";
         case q::Q8_0R: return "Q8_0R";
