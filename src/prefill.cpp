@@ -624,6 +624,8 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         const float cnorm = 1.0f / std::sqrt((float) (4 * (full ? 2 : 1) + 1));
         const float * proj = bproj_;
         const int groups = nh + 2 * nkv + nh;
+        auto run_bqkv = [&](auto kv16_c) {
+        constexpr bool KV16 = decltype(kv16_c)::value;
         P("b_qkv", q_.parallel_for(sycl::nd_range<1>((size_t) n * groups * HD, HD), [=](sycl::nd_item<1> it) {
             const auto grp = it.get_group();
             const int gg = (int) it.get_group(0), t = (int) it.get_local_id(0);
@@ -660,7 +662,12 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                 if (is_v) x *= 1.0f / sycl::sqrt(ss / HD + 1e-6f);
                 else x *= sycl::clamp(qk_clip / (sycl::sqrt(ss) + 1e-6f), 0.0f, 1.0f);
                 const int idx = ring ? pos % ring : pos;
-                kv_put(grp, it.get_sub_group(), t, x, kv4, is_v ? vc : kc, is_v ? vs : ks, ((size_t) kh * kvlen + idx) * HD + t);
+                const size_t oidx = ((size_t) kh * kvlen + idx) * HD + t;
+                if constexpr (KV16) {
+                    reinterpret_cast<sycl::half *>(is_v ? vc : kc)[oidx] = (sycl::half) x;
+                } else {
+                    kv_put(grp, it.get_sub_group(), t, x, kv4, is_v ? vc : kc, is_v ? vs : ks, oidx);
+                }
             } else {
                 const int rh = g - nh - 2 * nkv;
                 const int i = rh * n_rel + t;
@@ -670,6 +677,9 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                 if (t < n_rel) rf[(size_t) tok * nh * n_rel + i] = x * tau;
             }
         }));
+        };
+        if (kv16_) run_bqkv(std::true_type{});
+        else run_bqkv(std::false_type{});
         // convolution history of K and V: the chunk's last 3 raw inputs (K at channel 0, V at kvw)
         bhist("b_qkv", bproj_ + 3072, PJ, v.slot, 0, 2 * kvw, n);
     }
@@ -695,6 +705,8 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         // scores (about 29 KB, four work-groups per Xe-core).
         const int mt = rows / 8;  // 8-row tiles
         constexpr int PVT = MAXR / 8 * (HD / 16) / RPG;  // output tiles per sub-group (at most)
+        auto run_battn_xmx = [&](auto kv16_c) {
+        constexpr bool KV16 = decltype(kv16_c)::value;
         P("b_attn", q_.submit([&](sycl::handler & cgh) {
             // Q staging, then [K^T | V] with aligned stores of packed XMX operands.
             using Half16 = sycl::vec<sycl::half, 16>;
@@ -746,12 +758,16 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                 const int klo = swa ? sycl::max(0, pfirst - n_swa + 1) : 0;
                 using Half8 = sycl::vec<sycl::half, 8>;
                 auto tile8 = [=](const int8_t * cache, const sycl::half * scales, size_t o) {
-                    float values[8];
-                    kv_get<8>(cache, kv4, o, values);
-                    const float d = (float) scales[o / 32];
-                    Half8 out;
-                    for (int e = 0; e < 8; ++e) out[e] = (sycl::half) (values[e] * d);
-                    return out;
+                    if constexpr (KV16) {
+                        return *(const Half8 *) (reinterpret_cast<const sycl::half *>(cache) + o);
+                    } else {
+                        float values[8];
+                        kv_get<8>(cache, kv4, o, values);
+                        const float d = (float) scales[o / 32];
+                        Half8 out;
+                        for (int e = 0; e < 8; ++e) out[e] = (sycl::half) (values[e] * d);
+                        return out;
+                    }
                 };
                 for (int kt = klo; kt <= plast; kt += KT) {
                     // Pack adjacent K-operand elements for XMX as we stage them, instead of repacking at each load.
@@ -880,7 +896,12 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                 }
             });
         }));
-        } else
+        };
+        if (kv16_) run_battn_xmx(std::true_type{});
+        else run_battn_xmx(std::false_type{});
+        } else {
+        auto run_battn_vec = [&](auto kv16_c) {
+        constexpr bool KV16 = decltype(kv16_c)::value;
         P("b_attn", q_.submit([&](sycl::handler & cgh) {
             sycl::local_accessor<float, 1> sQ(MAXR * HD, cgh);
             sycl::local_accessor<float, 1> sR(MAXR * 16, cgh);
@@ -923,13 +944,22 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                         if (k <= plast) {
                             const int idx = ring ? k % ring : k;
                             const size_t o = ((size_t) kvh * kvlen + idx) * HD + d8;
-                            float kv[8], vv[8];
-                            kv_get<8>(kc, kv4, o, kv);
-                            kv_get<8>(vc, kv4, o, vv);
-                            const float kd = (float) ksc[o / 32], vd = (float) vsc[o / 32];
-                            for (int e = 0; e < 8; ++e) {
-                                sK[j * HD + d8 + e] = kv[e] * kd;
-                                sV[j * HD + d8 + e] = vv[e] * vd;
+                            if constexpr (KV16) {
+                                const sycl::vec<sycl::half, 8> kh = *(const sycl::vec<sycl::half, 8> *) (reinterpret_cast<const sycl::half *>(kc) + o);
+                                const sycl::vec<sycl::half, 8> vh = *(const sycl::vec<sycl::half, 8> *) (reinterpret_cast<const sycl::half *>(vc) + o);
+                                for (int e = 0; e < 8; ++e) {
+                                    sK[j * HD + d8 + e] = (float) kh[e];
+                                    sV[j * HD + d8 + e] = (float) vh[e];
+                                }
+                            } else {
+                                float kv[8], vv[8];
+                                kv_get<8>(kc, kv4, o, kv);
+                                kv_get<8>(vc, kv4, o, vv);
+                                const float kd = (float) ksc[o / 32], vd = (float) vsc[o / 32];
+                                for (int e = 0; e < 8; ++e) {
+                                    sK[j * HD + d8 + e] = kv[e] * kd;
+                                    sV[j * HD + d8 + e] = vv[e] * vd;
+                                }
                             }
                         } else {
                             for (int e = 0; e < 8; ++e) {
@@ -997,6 +1027,10 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                 }
             });
         }));
+        };
+        if (kv16_) run_battn_vec(std::true_type{});
+        else run_battn_vec(std::false_type{});
+        }
     }
 
     // output projection, its convolution across time, residual

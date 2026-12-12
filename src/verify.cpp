@@ -2222,7 +2222,7 @@ void FastEngine::build_vgraph(int bi) {
 
 bool FastEngine::can_fast_verify(int n) const {
     static const bool on = !getenv("INK_FAST_VERIFY") || std::string(getenv("INK_FAST_VERIFY")) != "0";
-    return on && n >= 1 && n <= VFAST && !cpu_;
+    return on && n >= 1 && n <= VFAST && !cpu_ && !kv16_;
 }
 
 int FastEngine::run_fast_verify(const std::vector<int> & tokens, int pos0) {

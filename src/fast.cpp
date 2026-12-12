@@ -875,8 +875,9 @@ void FastEngine::run_mv(const char * label0, const std::vector<MvGroup> & plan) 
 FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_graph, int prompt_chunk, int kv_bits)
     : q_(q), m_(m), hp_(m.hp), n_ctx_(n_ctx), TB_(prompt_chunk), vuse_graph_(use_graph) {
     if (const char * e = getenv("INK_KV")) kv_bits = atoi(e);
-    if (kv_bits != 8 && kv_bits != 4) throw std::runtime_error("fast engine: KV cache bits must be 8 or 4");
+    if (kv_bits != 16 && kv_bits != 8 && kv_bits != 4) throw std::runtime_error("fast engine: KV cache bits must be 16, 8, or 4");
     kv4_ = kv_bits == 4;
+    kv16_ = kv_bits == 16;
     const Hparams & h = hp_;
     if (h.n_embd != D || h.head_dim != HD || h.n_head % h.n_head_kv || h.n_head / h.n_head_kv > 4 || h.n_rel > 16 ||
         h.n_expert > 256 || h.n_used > 16)
@@ -891,7 +892,7 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
         // its own earlier tokens still need
         const int len = h.is_swa[ip] ? std::min(h.n_swa + TB_, n_ctx) : n_ctx;
         kv_len_.push_back(len);
-        need += 2ull * len * (kv_val_bytes(kvw) + kvw / 32 * sizeof(sycl::half)) + (uint64_t) h.conv_channels() * 3 * sizeof(float);
+        need += 2ull * len * (kv_val_bytes(kvw) + kv_scale_elems(kvw) * sizeof(sycl::half)) + (uint64_t) h.conv_channels() * 3 * sizeof(float);
     }
     need += 64ull << 20;  // decode activations
     const size_t TD = (size_t) TB_ * D;
@@ -900,7 +901,7 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
     need += bfloats * sizeof(float) + (size_t) TB_ * (2 + 2 * h.n_used) * sizeof(int32_t) + 64 * 1024;
     if (getenv("INK_MEM")) {
         uint64_t kv = 0;
-        for (int s2 = 0; s2 < h.n_slot(); ++s2) kv += 2ull * kv_len_[s2] * (kv_val_bytes(kvw) + kvw / 32 * sizeof(sycl::half));
+        for (int s2 = 0; s2 < h.n_slot(); ++s2) kv += 2ull * kv_len_[s2] * (kv_val_bytes(kvw) + kv_scale_elems(kvw) * sizeof(sycl::half));
         std::fprintf(stderr, "memory: KV %.0f MiB (%d slots), prompt buffers %.0f MiB (%zu floats/token, n_vectors %zu), total %.0f MiB\n",
                      kv / 1048576.0, h.n_slot(), bfloats * 4 / 1048576.0, bfloats / TB_, nvec, need / 1048576.0);
     }
@@ -915,8 +916,9 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
             kc_.push_back(dev<int8_t>((size_t) kv_len_[s] * kv_val_bytes(kvw)));
             vc_.push_back(dev<int8_t>((size_t) kv_len_[s] * kv_val_bytes(kvw)));
         }
-        ks_.push_back(dev<sycl::half>((size_t) kv_len_[s] * kvw / 32));
-        vs_.push_back(dev<sycl::half>((size_t) kv_len_[s] * kvw / 32));
+        const size_t sc_n = std::max<size_t>(1, (size_t) kv_len_[s] * kv_scale_elems(kvw));
+        ks_.push_back(dev<sycl::half>(sc_n));
+        vs_.push_back(dev<sycl::half>(sc_n));
         hist_.push_back(dev<float>((size_t) h.conv_channels() * 3));
         q_.fill(hist_.back(), 0.0f, (size_t) h.conv_channels() * 3);
     }
@@ -1367,6 +1369,8 @@ void FastEngine::visit(const Visit & v) {
         const bool full = !swa;
         const float * kd = full ? kdyn : nullptr, * vd = full ? vdyn : nullptr;
         const float cnorm = 1.0f / std::sqrt((float) (4 * (full ? 2 : 1) + 1));
+        auto run_qkv_post = [&](auto kv16_c) {
+        constexpr bool KV16 = decltype(kv16_c)::value;
         P("qkv_post", q_.parallel_for(sycl::nd_range<1>((size_t) (nh + 2 * nkv + nh) * HD, HD), [=](sycl::nd_item<1> it) {
             const auto grp = it.get_group();
             const int g = (int) it.get_group(0), t = (int) it.get_local_id(0);
@@ -1398,7 +1402,12 @@ void FastEngine::visit(const Visit & v) {
                 if (is_v) x *= 1.0f / sycl::sqrt(ss / HD + 1e-6f);
                 else x *= sycl::clamp(qk_clip / (sycl::sqrt(ss) + 1e-6f), 0.0f, 1.0f);
                 const int idx = ring ? pos % ring : pos;
-                kv_put(grp, it.get_sub_group(), t, x, kv4, is_v ? vc : kc, is_v ? vs : ks, ((size_t) kh * kvlen + idx) * HD + t);
+                const size_t oidx = ((size_t) kh * kvlen + idx) * HD + t;
+                if constexpr (KV16) {
+                    reinterpret_cast<sycl::half *>(is_v ? vc : kc)[oidx] = (sycl::half) x;
+                } else {
+                    kv_put(grp, it.get_sub_group(), t, x, kv4, is_v ? vc : kc, is_v ? vs : ks, oidx);
+                }
             } else {  // R head (n_rel values)
                 const int rh = g - nh - 2 * nkv;
                 const int i = rh * n_rel + t;
@@ -1408,6 +1417,9 @@ void FastEngine::visit(const Visit & v) {
                 if (t < n_rel) rf[i] = x * tau;
             }
         }));
+        };
+        if (kv16_) run_qkv_post(std::true_type{});
+        else run_qkv_post(std::false_type{});
     }
 
     // 6: attention, split over chunks of keys; then combine the chunks with the sink and the output gate
@@ -1664,8 +1676,112 @@ void FastEngine::visit(const Visit & v) {
             });
         }));
         };
-        if (swa) run_attn(std::integral_constant<int, INK_SWA_AWG>{});
-        else run_attn(std::integral_constant<int, 256>{});
+        auto run_attn_f16 = [&](auto awg_c) {
+        constexpr int AWG = decltype(awg_c)::value, FCH = AWG;
+        const sycl::half * kh16 = reinterpret_cast<const sycl::half *>(kch);
+        const sycl::half * vh16 = reinterpret_cast<const sycl::half *>(vch);
+        P(swa ? "attn_swa" : "attn_full", q_.submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> sq(4 * HD, cgh);
+            sycl::local_accessor<float, 1> sr(4 * 16, cgh);
+            sycl::local_accessor<float, 1> sp(4 * FCH, cgh);
+            sycl::local_accessor<float, 1> sa(4 * HD, cgh);
+            cgh.parallel_for(sycl::nd_range<1>((size_t) nkv * nc * AWG, AWG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                const auto grp = it.get_group();
+                const int g = (int) it.get_group(0), t = (int) it.get_local_id(0);
+                const int kvh = g / nc, c = g % nc, h0 = kvh * ratio;
+                const int pos = *posp;
+                const int lo = swa ? sycl::max(0, pos - n_swa + 1) : 0;
+                const int k0 = lo + c * ch;
+                if (k0 > pos) {
+                    for (int j = 0; j < ratio; ++j) {
+                        float * out = part + ((size_t) (h0 + j) * pstride + c) * (HD + 2);
+                        if (t == 0) { out[0] = -INFINITY; out[1] = 0.0f; }
+                        if (t < HD) out[2 + t] = 0.0f;
+                    }
+                    return;
+                }
+                for (int i = t; i < ratio * HD; i += AWG) sq[i] = qf[h0 * HD + i];
+                for (int i = t; i < ratio * n_rel; i += AWG) sr[i] = rf[h0 * n_rel + i];
+                for (int i = t; i < ratio * HD; i += AWG) sa[i] = 0.0f;
+                sycl::group_barrier(grp);
+                const int k = k0 + t;
+                const bool valid = t < ch && k <= pos;
+                float sc[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+                if (valid) {
+                    const int idx = ring ? k % ring : k;
+                    const size_t kbase = ((size_t) kvh * kvlen + idx) * HD;
+                    float dot[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    for (int d = 0; d < HD; d += 8) {
+                        const sycl::vec<sycl::half, 8> kv = *(const sycl::vec<sycl::half, 8> *) (kh16 + kbase + d);
+                        for (int j = 0; j < ratio; ++j)
+                            for (int e = 0; e < 8; ++e) dot[j] += (float) kv[e] * sq[j * HD + d + e];
+                    }
+                    for (int j = 0; j < ratio; ++j) sc[j] = dot[j] * scale;
+                    const int dist = pos - k;
+                    if (dist < extent) {
+                        for (int r = 0; r < n_rel; ++r) {
+                            const float bb = rb[r + n_rel * dist];
+                            for (int j = 0; j < ratio; ++j) sc[j] += bb * sr[j * n_rel + r];
+                        }
+                    }
+                }
+                float m[4], l[4];
+                for (int j = 0; j < ratio; ++j) {
+                    m[j] = sycl::reduce_over_group(grp, sc[j], sycl::maximum<float>());
+                    const float pr = valid ? sycl::exp(sc[j] - m[j]) : 0.0f;
+                    if (t < ch) sp[j * FCH + t] = pr;
+                    l[j] = sycl::reduce_over_group(grp, pr, sycl::plus<float>());
+                }
+                sycl::group_barrier(grp);
+                {
+                    const auto sgv = it.get_sub_group();
+                    const int sgid = (int) sgv.get_group_id()[0], lane = (int) sgv.get_local_id()[0];
+                    const int KGH = (AWG / SG) / ratio;
+                    const int j = sgid % ratio, kg = sgid / ratio, sub = lane / 4, d32 = (lane % 4) * 32;
+                    if (kg < KGH) {
+                        float acc[32] = {};
+                        const int nk = sycl::min(ch, pos - k0 + 1);
+                        for (int b4 = kg * 4; b4 < nk; b4 += KGH * 4) {
+                            const int jj = b4 + sub;
+                            if (jj < nk) {
+                                const int kk = k0 + jj;
+                                const int idx = ring ? kk % ring : kk;
+                                const size_t vi = ((size_t) kvh * kvlen + idx) * HD + d32;
+                                const float w = sp[j * FCH + jj];
+                                for (int e = 0; e < 32; e += 8) {
+                                    const sycl::vec<sycl::half, 8> vv = *(const sycl::vec<sycl::half, 8> *) (vh16 + vi + e);
+                                    for (int u = 0; u < 8; ++u) acc[e + u] += w * (float) vv[u];
+                                }
+                            }
+                        }
+                        for (int e = 0; e < 32; ++e) {
+                            float v = acc[e];
+                            v += sycl::permute_group_by_xor(sgv, v, 4);
+                            v += sycl::permute_group_by_xor(sgv, v, 8);
+                            acc[e] = v;
+                        }
+                        if (sub == 0)
+                            for (int e = 0; e < 32; ++e)
+                                sycl::atomic_ref<float, sycl::memory_order::relaxed, sycl::memory_scope::work_group, sycl::access::address_space::local_space>(
+                                    sa[j * HD + d32 + e]).fetch_add(acc[e]);
+                    }
+                }
+                sycl::group_barrier(grp);
+                for (int j = 0; j < ratio; ++j) {
+                    float * out = part + ((size_t) (h0 + j) * pstride + c) * (HD + 2);
+                    if (t < HD) out[2 + t] = sa[j * HD + t];
+                    if (t == 0) { out[0] = m[j]; out[1] = l[j]; }
+                }
+            });
+        }));
+        };
+        if (kv16_) {
+            if (swa) run_attn_f16(std::integral_constant<int, INK_SWA_AWG>{});
+            else run_attn_f16(std::integral_constant<int, 256>{});
+        } else {
+            if (swa) run_attn(std::integral_constant<int, INK_SWA_AWG>{});
+            else run_attn(std::integral_constant<int, 256>{});
+        }
         float * att = att_;
         const float * sk = sink, * gt = gate;
         // combine the chunks: a work-group per head, 8 groups of chunks x HD dims (the old one-thread-per-dim loop
@@ -2013,25 +2129,27 @@ int FastEngine::step_argmax(int token, int pos) {
 void FastEngine::kv_copy(int sl, size_t tok0, size_t ntok, uint8_t * host, bool to_host) {
     if (!to_host && !is_swa_slot(sl)) vmm_kv_.ensure_committed((int) (tok0 + ntok));
     // head-major cache: each head's tokens [tok0, tok0 + ntok) are contiguous; host bytes are K values, K scales,
-    // V values, V scales, each head after head
+    // V values, V scales, each head after head (scales omitted for kv16)
     const size_t len = kv_len_[sl], nh = hp_.n_head_kv;
-    const size_t vb = kv_val_bytes(ntok * HD), sb = ntok * HD / 32 * sizeof(sycl::half);
+    const size_t vb = kv_val_bytes(ntok * HD), sb = kv_scale_elems(ntok * HD) * sizeof(sycl::half);
     size_t o = 0;
-    for (int kind = 0; kind < 4; ++kind)
+    for (int kind = 0; kind < 4; ++kind) {
+        const size_t n = kind % 2 ? sb : vb;
+        if (n == 0) continue;
         for (size_t hh = 0; hh < nh; ++hh) {
             const size_t first = (hh * len + tok0) * HD;  // value index
             void * dev = kind == 0 ? (void *) (kc_[sl] + kv_val_bytes(first)) : kind == 1 ? (void *) (ks_[sl] + first / 32)
                        : kind == 2 ? (void *) (vc_[sl] + kv_val_bytes(first)) : (void *) (vs_[sl] + first / 32);
-            const size_t n = kind % 2 ? sb : vb;
             if (to_host) q_.memcpy(host + o, dev, n);
             else q_.memcpy(dev, host + o, n);
             o += n;
         }
+    }
 }
 
 
 size_t FastEngine::kv_bytes_(size_t ntok, size_t kvw) const {
-    return 2 * (ntok * kv_val_bytes(kvw) + ntok * kvw / 32 * sizeof(sycl::half));
+    return 2 * (ntok * kv_val_bytes(kvw) + ntok * kv_scale_elems(kvw) * sizeof(sycl::half));
 }
 
 void FastEngine::save(Snapshot & s, int pos) {

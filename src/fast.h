@@ -37,7 +37,7 @@ class FastEngine {
 public:
     // use_graph = false submits kernels directly (debugging, and the per-visit hook)
     // prompt_chunk: tokens per prompt chunk (bigger = fewer expert-weight decodes per token, more memory)
-    // kv_bits: 8 (int8) or 4 (q4_0-style) K/V cache; env INK_KV overrides
+    // kv_bits: 16 (fp16 lossless), 8 (int8), or 4 (q4_0-style) K/V cache; env INK_KV overrides
     FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_graph = true, int prompt_chunk = 256, int kv_bits = 8);
     ~FastEngine();
     FastEngine(const FastEngine &) = delete;
@@ -103,7 +103,7 @@ public:
     // conversation, so another request can use the engine and this one can come back later)
     void stash(Snapshot & dst, const Snapshot & src);
     bool is_swa_slot(int slot) const;
-    int kv_bits() const { return kv4_ ? 4 : 8; }
+    int kv_bits() const { return kv16_ ? 16 : (kv4_ ? 4 : 8); }
 
     // Called after each visit of a prompt chunk with "l_out-<slot>", the device array [n][n_embd] and n.
     std::function<void(const std::string & name, const float * dev, int n)> bhook;
@@ -154,9 +154,11 @@ private:
     int32_t * pos_ = nullptr;
 
     // caches per slot: full-attention slots hold n_ctx positions, sliding-window slots a ring of n_swa
-    // K and V cache: int8 values with one f16 scale per 32 values (q8_0-style), per slot
-    bool kv4_ = false;  // 4-bit cache values
-    size_t kv_val_bytes(size_t nvals) const { return kv4_ ? nvals / 2 : nvals; }
+    // K and V cache: fp16 (kv16), int8 (kv8), or 4-bit (kv4) with one f16 scale per 32 values (unused for kv16)
+    bool kv4_ = false;   // 4-bit cache values
+    bool kv16_ = false;  // 16-bit lossless fp16 cache values
+    size_t kv_val_bytes(size_t nvals) const { return kv16_ ? nvals * sizeof(sycl::half) : (kv4_ ? nvals / 2 : nvals); }
+    size_t kv_scale_elems(size_t nvals) const { return kv16_ ? 0 : nvals / 32; }
     size_t kv_bytes_(size_t ntok, size_t kvw) const;  // one slot's snapshot bytes for ntok tokens
     std::vector<int8_t *> kc_, vc_;
     std::vector<sycl::half *> ks_, vs_;
