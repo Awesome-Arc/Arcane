@@ -1295,6 +1295,7 @@ const std::vector<float> & FastEngine::verify_prefill(const std::vector<int> & t
     const int n = (int) tokens.size();
     if (n < 1 || n > VMAX || n > TB_) throw std::runtime_error("verify: 1 to 16 tokens");
     if (pos0 + n > n_ctx_) throw std::runtime_error("verify: context is full");
+    vmm_kv_.ensure_committed(pos0 + n);
     ensure_vraw();
     verify_ = true;
     vn_ = n;
@@ -1371,6 +1372,7 @@ void FastEngine::commit(int keep) {
 const std::vector<float> & FastEngine::prefill(const std::vector<int> & tokens, int pos0) {
     if (tokens.empty()) throw std::runtime_error("prefill: no tokens");
     if (pos0 + (int) tokens.size() > n_ctx_) throw std::runtime_error("prefill: context is full");
+    vmm_kv_.ensure_committed(pos0 + (int) tokens.size());
     const Hparams & h = hp_;
     for (size_t c0 = 0; c0 < tokens.size(); c0 += TB_) {
         const int n = (int) std::min<size_t>(TB_, tokens.size() - c0);

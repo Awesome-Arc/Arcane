@@ -30,7 +30,7 @@ add_library(inkcore STATIC
   src/device.cpp
   src/model.cpp
 )
-target_include_directories(inkcore PUBLIC src)
+target_include_directories(inkcore PUBLIC src third_party)
 target_compile_options(inkcore PUBLIC ${INK_SYCL_FLAGS} -Wall -Wextra)
 if(INK_AOT AND INK_AOT_TARGETS STREQUAL "lnl_m")
   # 8-core Lunar Lake: lower register pressure in k_gate_up_r (INK_GUR=2) and 32 KB SLM tiles

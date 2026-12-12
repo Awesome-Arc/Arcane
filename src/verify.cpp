@@ -2258,6 +2258,7 @@ int FastEngine::run_fast_verify(const std::vector<int> & tokens, int pos0) {
 
 const std::vector<float> & FastEngine::verify(const std::vector<int> & tokens, int pos0) {
     const int n = (int) tokens.size();
+    vmm_kv_.ensure_committed(pos0 + n);
     if (!can_fast_verify(n)) return verify_prefill(tokens, pos0);
     run_fast_verify(tokens, pos0);
     vlogits_host_.resize((size_t) n * hp_.n_vocab);
@@ -2268,6 +2269,7 @@ const std::vector<float> & FastEngine::verify(const std::vector<int> & tokens, i
 
 std::vector<int32_t> FastEngine::verify_argmax(const std::vector<int> & tokens, int pos0) {
     const int n = (int) tokens.size();
+    vmm_kv_.ensure_committed(pos0 + n);
     const size_t V = hp_.n_vocab;
     if (!can_fast_verify(n)) {
         const auto & vl = verify_prefill(tokens, pos0);

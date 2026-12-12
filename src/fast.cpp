@@ -906,13 +906,25 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
     }
     Model::check_fits(q_, need, "the fast engine's caches and prompt buffers");
 
+    const bool use_vmm = vmm_kv_.init(q_, h.n_head_kv, (size_t) n_ctx_, kv_val_bytes((size_t) HD));
     for (int s = 0; s < h.n_slot(); ++s) {
-        kc_.push_back(dev<int8_t>((size_t) kv_len_[s] * kv_val_bytes(kvw)));
-        vc_.push_back(dev<int8_t>((size_t) kv_len_[s] * kv_val_bytes(kvw)));
+        if (use_vmm && !is_swa_slot(s)) {
+            kc_.push_back(vmm_kv_.reserve_slot_buffer());
+            vc_.push_back(vmm_kv_.reserve_slot_buffer());
+        } else {
+            kc_.push_back(dev<int8_t>((size_t) kv_len_[s] * kv_val_bytes(kvw)));
+            vc_.push_back(dev<int8_t>((size_t) kv_len_[s] * kv_val_bytes(kvw)));
+        }
         ks_.push_back(dev<sycl::half>((size_t) kv_len_[s] * kvw / 32));
         vs_.push_back(dev<sycl::half>((size_t) kv_len_[s] * kvw / 32));
         hist_.push_back(dev<float>((size_t) h.conv_channels() * 3));
         q_.fill(hist_.back(), 0.0f, (size_t) h.conv_channels() * 3);
+    }
+    if (use_vmm) {
+        // Commit the first 2 MiB page per head at startup so position-0 / warmup accesses are immediately backed.
+        vmm_kv_.ensure_committed(1);
+        std::fprintf(stderr, "vmm_kv: active (page=%zu MiB, reserved=%zu MiB, initial_committed=%zu MiB)\n",
+                     vmm_kv_.page_bytes() >> 20, vmm_kv_.reserved_bytes() >> 20, vmm_kv_.committed_bytes() >> 20);
     }
     token_ = dev<int32_t>(1);
     pos_ = dev<int32_t>(1);
@@ -1038,7 +1050,8 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
             budget = (size_t) atoll(e) << 20;
         } else {
             const DeviceInfo di = describe(q_.get_device());
-            budget = di.free_bytes > (768ull << 20) ? di.free_bytes - (768ull << 20) : 0;
+            const size_t reserve = (768ull << 20) + vmm_kv_.uncommitted_bytes();
+            budget = di.free_bytes > reserve ? di.free_bytes - reserve : 0;
         }
         cache_slots_ = per_slot ? (int) std::min<size_t>(h.n_expert, budget / per_slot) : 0;
         ecache_.resize(h.n_layer);
@@ -1200,6 +1213,7 @@ void FastEngine::build_graph() {
 
 FastEngine::~FastEngine() {
     q_.wait();
+    vmm_kv_.release();
     for (void * p : allocs_) sycl::free(p, q_);
     drain_on_teardown(q_);
 }
@@ -1942,6 +1956,7 @@ const std::vector<float> & FastEngine::draft(int token, int pos, int n_pass) {
 
 void FastEngine::run_step(int token, int pos) {
     if (pos >= n_ctx_) throw std::runtime_error("context is full");
+    vmm_kv_.ensure_committed(pos + 1);
     q_.memcpy(token_, &token, sizeof(int32_t));
     q_.memcpy(pos_, &pos, sizeof(int32_t));
     if (!graphs_.empty()) {
@@ -1996,6 +2011,7 @@ int FastEngine::step_argmax(int token, int pos) {
 
 // one slot's cache for tokens [tok0, tok0 + ntok) <-> host bytes laid out K, K scales, V, V scales
 void FastEngine::kv_copy(int sl, size_t tok0, size_t ntok, uint8_t * host, bool to_host) {
+    if (!to_host && !is_swa_slot(sl)) vmm_kv_.ensure_committed((int) (tok0 + ntok));
     // head-major cache: each head's tokens [tok0, tok0 + ntok) are contiguous; host bytes are K values, K scales,
     // V values, V scales, each head after head
     const size_t len = kv_len_[sl], nh = hp_.n_head_kv;

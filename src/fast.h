@@ -16,6 +16,7 @@
 
 #include "cpu_experts.h"
 #include "model.h"
+#include "vmm_kv.h"
 
 namespace ink {
 
@@ -159,6 +160,7 @@ private:
     size_t kv_bytes_(size_t ntok, size_t kvw) const;  // one slot's snapshot bytes for ntok tokens
     std::vector<int8_t *> kc_, vc_;
     std::vector<sycl::half *> ks_, vs_;
+    VmmKvPool vmm_kv_;
     void kv_copy(int slot, size_t tok0, size_t ntok, uint8_t * host, bool to_host);  // K, K scales, V, V scales
     std::vector<float *> hist_;
     std::vector<int> kv_len_;
