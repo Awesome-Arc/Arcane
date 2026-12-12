@@ -14,6 +14,7 @@
 #include <array>
 #include <vector>
 
+#include "bcs_queue.h"
 #include "cpu_experts.h"
 #include "model.h"
 #include "vmm_kv.h"
@@ -222,6 +223,11 @@ private:
     uint8_t * stage_pool_ = nullptr;  // = the hot-expert cache's memory (one allocation)
     size_t stage_bytes_ = 0;
     bool staged_ = false;
+    std::unique_ptr<BcsQueue> bcs_;
+    sycl::event ev_wg_free_, ev_wd_free_;
+    bool has_wg_free_ = false, has_wd_free_ = false;
+    size_t prev_gu_end_ = 0, prev_wd_off_ = 0;
+    void bcs_reset();
     void refresh_cache();
     int tokens_since_refresh_ = 0;
     bool cache_warm_ = false;

@@ -1063,6 +1063,7 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
             // one allocation, also the prompt path's staging area for offloaded expert tensors
             stage_bytes_ = (size_t) cache_slots_ * per_slot + 6 * 256 * (size_t) h.n_layer;  // + 256-byte alignment of each plane
             stage_pool_ = dev<uint8_t>(stage_bytes_);
+            bcs_ = std::make_unique<BcsQueue>(q_);
             size_t used = 0;
             auto carve = [&](size_t n) {
                 uint8_t * q = stage_pool_ + used;
@@ -1217,9 +1218,18 @@ void FastEngine::build_graph() {
 
 FastEngine::~FastEngine() {
     q_.wait();
+    bcs_.reset();
     vmm_kv_.release();
     for (void * p : allocs_) sycl::free(p, q_);
     drain_on_teardown(q_);
+}
+
+void FastEngine::bcs_reset() {
+    if (bcs_) bcs_->reset();
+    has_wg_free_ = false;
+    has_wd_free_ = false;
+    prev_gu_end_ = 0;
+    prev_wd_off_ = 0;
 }
 
 // Build every job table without submitting work.

@@ -514,6 +514,36 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
     auto store = [&](int id) { return bstore_ + (size_t) id * TD; };
     const W * norms[3] = {swa ? &L.attn_norm : &L.q_inp_norm, swa ? &L.attn_norm : &L.k_inp_norm, swa ? &L.attn_norm : &L.v_inp_norm};
 
+    // Dedicated Blitter Copy Engine (BCS) async H2D staging of offloaded experts:
+    // overlaps gate_up DMA with attention + mix + router, and (when both fit in stage_pool_)
+    // overlaps down DMA with gate_up XMX compute.
+    bool bcs_gu = false, bcs_dn = false;
+    W wg_staged{}, wd_staged{};
+    sycl::event ev_gu_ready, ev_dn_ready;
+    size_t gu_bytes = 0, off_dn = 0;
+    if (bcs_ && bcs_->ok() && !profile && use_xmx && v.ip < (int) m_.offloaded.size() && m_.offloaded[v.ip] && stage_pool_) {
+        gu_bytes = BcsQueue::tensor_bytes(L.gate_up);
+        const size_t dn_bytes = BcsQueue::tensor_bytes(L.down);
+        off_dn = (gu_bytes + 255) & ~size_t(255);
+        if (gu_bytes <= stage_bytes_) {
+            if (bcs_->avail() < 4) {
+                q_.wait();
+                bcs_reset();
+            }
+            const sycl::event * w0 = has_wg_free_ ? &ev_wg_free_ : nullptr;
+            const sycl::event * w1 = (has_wd_free_ && gu_bytes > prev_wd_off_) ? &ev_wd_free_ : nullptr;
+            ev_gu_ready = bcs_->copy_tensor_async(L.gate_up, stage_pool_, w0, w1, wg_staged);
+            staged_ = true;
+            bcs_gu = true;
+            if (off_dn + dn_bytes <= stage_bytes_) {
+                const sycl::event * d0 = has_wd_free_ ? &ev_wd_free_ : nullptr;
+                const sycl::event * d1 = (has_wg_free_ && off_dn < prev_gu_end_) ? &ev_wg_free_ : nullptr;
+                ev_dn_ready = bcs_->copy_tensor_async(L.down, stage_pool_ + off_dn, d0, d1, wd_staged);
+                bcs_dn = true;
+            }
+        }
+    }
+
     if (v.restart >= 0) {
         BMix a;
         a.cur = bxa_;
@@ -1135,7 +1165,13 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
     static const int gx_dbg = getenv("INK_EXP_SKIP") ? atoi(getenv("INK_EXP_SKIP")) : 0;  // 1: skip decode, 2: skip XMX  // A/B switch for the transposed expert kernel
     if (use_xmx) {
         // gate-up on XMX into a scratch [pair][2 n_ff], then SITU; down on XMX weighted per pair; per-token sum
-        const W wg = stage(L.gate_up, v.ip);  // offloaded: streamed to VRAM by the copy engine first
+        W wg{};
+        if (bcs_gu) {
+            q_.ext_oneapi_submit_barrier({ev_gu_ready});
+            wg = wg_staged;
+        } else {
+            wg = stage(L.gate_up, v.ip);  // offloaded: streamed to VRAM by the copy engine first
+        }
         const int nff = h.n_ff, nu = h.n_used;
         if ((int) wg.ne[1] != 2 * nff || nff % (GR / 2)) throw std::runtime_error("prefill: gate-up shape does not fit the fused kernel");
         GxOut og;
@@ -1143,20 +1179,44 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         og.nff = nff;
         og.beta = h.situ_beta;
         og.lb = h.situ_lb;
+        sycl::event ev_gu_done;
         dispatch_type(wg.ktype, [&](auto tag) {
-            P("b_gate_up", k_gxmm<decltype(tag)::value, GX_SITU, float>(q_, wref(wg), (int) wg.ne[0], (int) wg.ne[1], bf_, D, nu, bpairs_, btiles_,
-                                                                        max_tiles, L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, nullptr, og, gx_dbg));
+            ev_gu_done = k_gxmm<decltype(tag)::value, GX_SITU, float>(q_, wref(wg), (int) wg.ne[0], (int) wg.ne[1], bf_, D, nu, bpairs_, btiles_,
+                                                                     max_tiles, L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, nullptr, og, gx_dbg);
+            P("b_gate_up", ev_gu_done);
         });
-        const W wd = stage(L.down, v.ip);
+        W wd{};
+        if (bcs_dn) {
+            ev_wg_free_ = ev_gu_done;
+            has_wg_free_ = true;
+            prev_gu_end_ = gu_bytes;
+            q_.ext_oneapi_submit_barrier({ev_dn_ready});
+            wd = wd_staged;
+        } else {
+            wd = stage(L.down, v.ip);
+        }
         GxOut od;
         od.y = bo_;
         od.ys = D;
         od.tdiv = nu;
         P("b_down", q_.memset(bo_, 0, (size_t) n * D * sizeof(float)));
+        sycl::event ev_wd_done;
         dispatch_type(wd.ktype, [&](auto tag) {
-            P("b_down", k_gxmm<decltype(tag)::value, GX_ADD, sycl::half>(q_, wref(wd), (int) wd.ne[0], D, bact_, nff, 1, bpairs_, btiles_, max_tiles,
-                                                                         L.down_s.ok() ? L.down_s.f32() : nullptr, bwts_, od, gx_dbg));
+            ev_wd_done = k_gxmm<decltype(tag)::value, GX_ADD, sycl::half>(q_, wref(wd), (int) wd.ne[0], D, bact_, nff, 1, bpairs_, btiles_, max_tiles,
+                                                                          L.down_s.ok() ? L.down_s.f32() : nullptr, bwts_, od, gx_dbg);
+            P("b_down", ev_wd_done);
         });
+        if (bcs_dn) {
+            ev_wd_free_ = ev_wd_done;
+            has_wd_free_ = true;
+            prev_wd_off_ = off_dn;
+        } else if (bcs_gu) {
+            ev_wg_free_ = ev_wd_done;
+            has_wg_free_ = true;
+            has_wd_free_ = false;
+            prev_gu_end_ = stage_bytes_;
+            prev_wd_off_ = stage_bytes_;
+        }
         P("b_conv", k_bconv_res(q_, bo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, bxb_, bxa_, false, n));
         bhist("b_conv", bo_, D, v.slot, 2 * kvw + D, D, n);
         return;
@@ -1376,6 +1436,7 @@ const std::vector<float> & FastEngine::verify_prefill(const std::vector<int> & t
     reload_cache();
     vlogits_host_.resize((size_t) n * h.n_vocab);
     q_.memcpy(vlogits_host_.data(), vlogits_, vlogits_host_.size() * sizeof(float)).wait();
+    bcs_reset();
     if (h.softcap > 0.0f)
         for (float & v : vlogits_host_) v = h.softcap * std::tanh(v / h.softcap);
     return vlogits_host_;
@@ -1465,6 +1526,7 @@ const std::vector<float> & FastEngine::prefill(const std::vector<int> & tokens, 
     }
     logits_.resize(h.n_vocab);
     q_.memcpy(logits_.data(), logits_dev_, h.n_vocab * sizeof(float)).wait();
+    bcs_reset();
     if (h.softcap > 0.0f)
         for (float & v : logits_) v = h.softcap * std::tanh(v / h.softcap);
     reload_cache();
