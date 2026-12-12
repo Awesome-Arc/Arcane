@@ -1,0 +1,31 @@
+# ArcAngel card profiles, read by install.sh. One line per card, tab separated.
+#
+# id      the --card name
+# chip    AOT compile target (bmg_g21, bmg_g31, or lnl_m)
+# vram    memory on the card, GiB
+# quant   Unsloth UD quant of Inkling 2 Mini downloaded for this card (unsloth/Inkling-2-Mini-GGUF)
+# kv      K/V cache bits (8 or 4)
+# ctx     context length in tokens
+# status  tested: run on this card (B580 here; B60, B70, 140V by contributors); untested: sized from the card's memory, not run yet
+# match   regular expression matched against `lspci` to detect the card
+# name    shown in the menu
+# oquant, okv, octx, olayers, ostatus: the offload recipe (--setup offload): quant, K/V bits, context, the
+#         layers whose routed experts stay in system RAM (INK_OFFLOAD: "once" = the 12 layers outside the loop,
+#         which run once per token), and its status
+#
+# How the numbers were picked: weights + K/V cache + ~0.45 GiB of prompt buffers + 0.5 GiB safety margin +
+# ~1 GiB for a desktop on the same card must fit. K/V per token of context: ~9 KiB at 4 bits, ~17 KiB at 8.
+# Quants: Q4_K_XL and Q8_K_XL share the same NVFP4 experts (40 of 48 expert tensors); Q8_K_XL only widens
+# the dense layers to BF16, so it costs a lot of bandwidth for very little quality: no card defaults to it.
+# Q3_K_XL, IQ3_XXS and IQ4_XS use weight formats the engine does not support yet (Q3_K, IQ3_S, IQ4_NL, Q5_0).
+# Offload recipes: UD-Q4_K_XL with the experts of the single-pass layers (8.3 GiB) in pinned system RAM, computed
+# by the CPU during decode (needs ~32 GB of RAM). On the B60/B70, Q4_K_XL already fits, so their offload recipe
+# buys context instead (Q8_K_XL differs from Q4_K_XL only in BF16 dense layers and layers 20-23).
+#
+#id	chip	vram	quant	kv	ctx	status	match	name	oquant	okv	octx	olayers	ostatus
+b570	bmg_g21	10	IQ1_S	4	32768	untested	Arc B570|8086:e20c	Arc B570 (10 GB)	Q4_K_XL	4	32768	0-6,18-23	untested
+b580	bmg_g21	12	Q2_K_XL	4	98304	tested	Arc B580|8086:e20b	Arc B580 (12 GB)	Q4_K_XL	4	98304	0-5,18-23	tested
+b50	bmg_g21	16	Q2_K_XL	8	262144	untested	Arc Pro B50|8086:e212	Arc Pro B50 (16 GB)	Q4_K_XL	8	262144	0-5,18-23	untested
+b60	bmg_g21	24	Q4_K_XL	8	262144	tested	Arc Pro B60|8086:e211	Arc Pro B60 (24 GB)	Q4_K_XL	4	1048576	0-5,18-23	tested
+b70	bmg_g31	32	Q4_K_XL	8	524288	tested	Arc Pro B70|Battlemage G31	Arc Pro B70 (32 GB)	Q4_K_XL	8	1048576	0-5,18-23	untested
+140v	lnl_m	32	Q4_K_M	8	32768	tested	Arc 140V|8086:64a0	Arc 140V (Lunar Lake)	Q2_K_XL	4	98304	none	untested
