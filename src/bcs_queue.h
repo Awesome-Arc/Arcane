@@ -23,7 +23,7 @@ namespace ink {
 
 class BcsQueue {
 public:
-    static constexpr uint32_t kEventPoolSize = 256;
+    static constexpr uint32_t kEventPoolSize = 512;
 
     explicit BcsQueue(sycl::queue & q) : ctx_(q.get_context()) {
         if (const char * e = std::getenv("ARCANE_BCS"); e && std::atoi(e) == 0) return;
@@ -121,6 +121,74 @@ public:
         const size_t b1 = w.aux ? rows * w.aux_row_bytes : 0;
         const size_t b2 = w.aux2 ? rows * w.aux2_row_bytes : 0;
         return b0 + b1 + b2;
+    }
+
+    static size_t expert_pair_bytes(const W & gu, const W & dn) {
+        auto one = [](const W & w) {
+            const size_t r = (size_t) w.ne[1];
+            return r * (w.row_bytes + (w.aux ? w.aux_row_bytes : 0) + (w.aux2 ? w.aux2_row_bytes : 0));
+        };
+        return one(gu) + one(dn);
+    }
+
+    // Asynchronously copy experts [e0, e0 + cnt) of both `gu` and `dn` contiguously into `dst` on BCS.
+    // Waits on-GPU on up to 2 SYCL events before starting; signals a fresh SYCL event when all planes finish.
+    sycl::event copy_expert_slice_async(const W & gu, const W & dn, int e0, int cnt, uint8_t * dst,
+                                        const sycl::event * wait0, const sycl::event * wait1,
+                                        W & out_gu, W & out_dn) {
+        auto align256 = [](size_t n) { return (n + 255) & ~size_t(255); };
+        struct Plane {
+            void * d;
+            const void * s;
+            size_t n;
+        };
+        Plane planes[6];
+        int np = 0;
+        size_t off = 0;
+        auto add_w = [&](const W & src, W & out) {
+            out = src;
+            out.ne[2] = cnt;
+            const size_t r0 = (size_t) e0 * (size_t) src.ne[1];
+            const size_t rc = (size_t) cnt * (size_t) src.ne[1];
+            const size_t b0 = rc * src.row_bytes;
+            out.p = dst + off;
+            planes[np++] = {dst + off, src.p + r0 * src.row_bytes, b0};
+            off += align256(b0);
+            if (src.aux) {
+                const size_t b1 = rc * src.aux_row_bytes;
+                out.aux = dst + off;
+                planes[np++] = {dst + off, src.aux + r0 * src.aux_row_bytes, b1};
+                off += align256(b1);
+            }
+            if (src.aux2) {
+                const size_t b2 = rc * src.aux2_row_bytes;
+                out.aux2 = dst + off;
+                planes[np++] = {dst + off, src.aux2 + r0 * src.aux2_row_bytes, b2};
+                off += align256(b2);
+            }
+        };
+        add_w(gu, out_gu);
+        add_w(dn, out_dn);
+
+        ze_event_handle_t waits[2];
+        uint32_t nwait = 0;
+        if (wait0) {
+            keep_alive_.push_back(*wait0);
+            waits[nwait++] = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(keep_alive_.back());
+        }
+        if (wait1) {
+            keep_alive_.push_back(*wait1);
+            waits[nwait++] = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(keep_alive_.back());
+        }
+        ze_event_handle_t sig = evs_[used_++];
+        for (int i = 0; i < np; ++i) {
+            const uint32_t nw = (i == 0) ? nwait : 0u;
+            ze_event_handle_t * wp = nw ? waits : nullptr;
+            ze_event_handle_t sp = (i + 1 == np) ? sig : nullptr;
+            fn_cl_copy_(cl_, planes[i].d, planes[i].s, planes[i].n, sp, nw, wp);
+        }
+        return sycl::make_event<sycl::backend::ext_oneapi_level_zero>(
+            {sig, sycl::ext::oneapi::level_zero::ownership::keep}, ctx_);
     }
 
     // Asynchronously copy all planes of `src` into `dst` on the BCS copy engine.

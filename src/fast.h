@@ -135,6 +135,8 @@ private:
     void build_graph();       // record one token as a command graph
     void visit(const Visit & v);
     void bvisit(const Visit & v, int n, int pos0);  // a prompt chunk of n tokens
+    void bvisit_pre_moe(const Visit & v, int n, int pos0);
+    bool prefill_macro(const std::vector<int> & tokens, int pos0);
     void run_bmm(const char * label, const std::vector<BJob> & js, int ntok);
     MvJob * jobs(const std::vector<MvJob> & js);  // the next job table (built once, then reused in order)
     std::vector<MvGroup> plan_mv(const std::vector<MvJob> & js);  // group by format, build tables
@@ -219,6 +221,7 @@ private:
     std::vector<char> seg_cache_;    // per graph segment: 1 = the cached-experts segment (runs during the CPU)
     void split_cache();
     W stage(const W & w, int ip);   // prompt path: offloaded expert tensor streamed into stage_pool_
+    W stage_cap(const W & w, int ip, size_t cap);
     void reload_cache();            // after staging overwrote the cache: copy its experts back
     uint8_t * stage_pool_ = nullptr;  // = the hot-expert cache's memory (one allocation)
     size_t stage_bytes_ = 0;
@@ -227,6 +230,8 @@ private:
     sycl::event ev_wg_free_, ev_wd_free_;
     bool has_wg_free_ = false, has_wd_free_ = false;
     size_t prev_gu_end_ = 0, prev_wd_off_ = 0;
+    sycl::event ev_slot_free_[2];
+    bool has_slot_free_[2] = {false, false};
     void bcs_reset();
     void refresh_cache();
     int tokens_since_refresh_ = 0;
@@ -238,7 +243,7 @@ private:
 
     // prompt chunks: token-major [TB_][...] arrays (prefill.cpp)
     int TB_ = 256;
-    int32_t * btok_ = nullptr, * bids_ = nullptr, * bpairs_ = nullptr, * btiles_ = nullptr;
+    int32_t * btok_ = nullptr, * bids_ = nullptr, * bpairs_ = nullptr, * btiles_ = nullptr, * btile_off_ = nullptr;
     float * bxa_ = nullptr, * bxb_ = nullptr, * bprelude_ = nullptr;
     sycl::half * bstore_ = nullptr;  // prompt path: the depth-mix states, f16
     float * bin_ = nullptr, * binn_ = nullptr, * bnin_ = nullptr, * bctl_ = nullptr, * bmsg_ = nullptr, * bmsgn_ = nullptr;

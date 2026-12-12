@@ -963,6 +963,7 @@ FastEngine::FastEngine(sycl::queue & q, const Model & m, int n_ctx, bool use_gra
     bids_ = dev<int32_t>((size_t) TB_ * h.n_used);
     bpairs_ = dev<int32_t>((size_t) TB_ * h.n_used);
     btiles_ = dev<int32_t>(1 + 3 * ((size_t) TB_ * h.n_used / 8 + h.n_expert + 1));
+    btile_off_ = dev<int32_t>((size_t) h.n_expert + 1);
     bxa_ = dev<float>(TD);
     bxb_ = dev<float>(TD);
     bprelude_ = dev<float>(TD);
@@ -1230,6 +1231,8 @@ void FastEngine::bcs_reset() {
     has_wd_free_ = false;
     prev_gu_end_ = 0;
     prev_wd_off_ = 0;
+    has_slot_free_[0] = false;
+    has_slot_free_[1] = false;
 }
 
 // Build every job table without submitting work.

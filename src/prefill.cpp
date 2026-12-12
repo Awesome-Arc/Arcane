@@ -177,11 +177,33 @@ template <uint32_t T> sycl::event k_xmm(sycl::queue & q, const BJobs J, int tota
 #endif
 constexpr int GT = INK_GT, GR = INK_GR;
 constexpr int GNS = GR / 16;              // sub-groups across the rows
-constexpr int GMT = GT / 8 / (RPG / GNS);  // 8-pair tiles per sub-group
 #ifndef INK_GK
 #define INK_GK 128
 #endif
 constexpr int GK = INK_GK;  // k-step of the expert kernel (>= the largest step_vals, 128)  // GT = 2 sub-group rows x GMT tiles x 8 pairs
+
+static inline bool supports_gt32(uint32_t t) {
+    return t == q::NVFP4R || t == q::Q8_0R || t == q::Q4_KR || t == q::Q5_KR ||
+           t == q::Q6_KR || t == q::Q2_0R || t == q::Q4_0 || t == q::IQ4_NL ||
+           t == q::IQ4_XS || t == q::MXFP4;
+}
+
+template <class F>
+static void dispatch_gt32_type(uint32_t t, F && f) {
+    switch (t) {
+        case q::NVFP4R: f(TypeTag<q::NVFP4R>{}); return;
+        case q::Q8_0R:  f(TypeTag<q::Q8_0R>{});  return;
+        case q::Q4_KR:  f(TypeTag<q::Q4_KR>{});  return;
+        case q::Q5_KR:  f(TypeTag<q::Q5_KR>{});  return;
+        case q::Q6_KR:  f(TypeTag<q::Q6_KR>{});  return;
+        case q::Q2_0R:  f(TypeTag<q::Q2_0R>{});  return;
+        case q::Q4_0:   f(TypeTag<q::Q4_0>{});   return;
+        case q::IQ4_NL: f(TypeTag<q::IQ4_NL>{}); return;
+        case q::IQ4_XS: f(TypeTag<q::IQ4_XS>{}); return;
+        case q::MXFP4:  f(TypeTag<q::MXFP4>{});  return;
+        default: throw std::runtime_error("gt32: unsupported weight type " + std::to_string(t));
+    }
+}
 
 // Epilogue of k_gxmm. GX_STORE: y[pair][row]. GX_SITU: the gate-up matrix (gate rows [0, nff), up rows
 // [nff, 2 nff)); a work-group takes GR/2 gate rows and the matching up rows and writes act[pair][i] =
@@ -195,29 +217,35 @@ struct GxOut {
     float beta = 0.0f, lb = 0.0f;
 };
 
-template <uint32_t T, int MODE, typename XT>
+template <uint32_t T, int MODE, typename XT, int GT_ = GT>
 sycl::event k_gxmm(sycl::queue & q, const WRef w, int cols, int rows_e, const XT * x, size_t xs, int pdiv, const int32_t * pairs,
-                   const int32_t * tiles, int max_tiles, const float * escale, const float * pw, const GxOut o, int dbg = 0) {
+                   const int32_t * tiles, int max_tiles, const float * escale, const float * pw, const GxOut o, int dbg = 0,
+                   const int32_t * tile_off = nullptr, int e0 = 0, int e1 = 0) {
+    constexpr int GMT_ = GT_ / 8 / (RPG / GNS);
+    static_assert(GMT_ >= 1 && GT_ == GMT_ * 8 * (RPG / GNS));
     const int rtiles = rows_e / GR;
     const bool ragged = cols % GK != 0;
     return q.submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<sycl::half, 1> sA(GT * GK, cgh);
+        sycl::local_accessor<sycl::half, 1> sA(GT_ * GK, cgh);
         // the weight tile in packed XMX layout; after the k loop it holds the accumulators (as float)
-        constexpr int SB = GK * GR > 2 * RPG * GMT * 128 ? GK * GR : 2 * RPG * GMT * 128;
+        constexpr int SB = GK * GR > 2 * RPG * GMT_ * 128 ? GK * GR : 2 * RPG * GMT_ * 128;
         using Half2 = sycl::vec<sycl::half, 2>;
         sycl::local_accessor<Half2, 1> sB(SB / 2, cgh);
         cgh.parallel_for(sycl::nd_range<1>((size_t) max_tiles * rtiles * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             const auto sg = it.get_sub_group();
             const int g = (int) it.get_group(0), t = (int) it.get_local_id(0);
             const int sgid = (int) sg.get_group_id()[0];
-            const int tile = g / rtiles, rt = g % rtiles;
-            if (tile >= tiles[0]) return;  // uniform over the work-group
+            const int t_lo = tile_off ? tile_off[e0] : 0;
+            const int t_hi = tile_off ? tile_off[e1] : tiles[0];
+            const int tile = t_lo + (g / rtiles), rt = g % rtiles;
+            if (tile >= t_hi) return;  // uniform over the work-group
             const int e = tiles[1 + 3 * tile], first = tiles[2 + 3 * tile], nb = tiles[3 + 3 * tile];
+            const int e_local = tile_off ? (e - e0) : e;
             // the matrix row behind local row n
             auto grow = [&](int n) { return MODE == GX_SITU ? (n < GR / 2 ? rt * (GR / 2) + n : o.nff + rt * (GR / 2) + n - GR / 2) : rt * GR + n; };
-            const int sm = sgid / GNS, sn = sgid % GNS;  // pairs [sm*8*GMT, ...), rows [sn*16, sn*16+16)
-            xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator, 8, 16> acc[GMT];
-            for (int m = 0; m < GMT; ++m) xmx::joint_matrix_fill(sg, acc[m], 0.0f);
+            const int sm = sgid / GNS, sn = sgid % GNS;  // pairs [sm*8*GMT_, ...), rows [sn*16, sn*16+16)
+            xmx::joint_matrix<sycl::sub_group, float, xmx::use::accumulator, 8, 16> acc[GMT_];
+            for (int m = 0; m < GMT_; ++m) xmx::joint_matrix_fill(sg, acc[m], 0.0f);
             const q::Tabs tb;
             constexpr int V = step_vals<T>();
             auto pA = sA.template get_multi_ptr<sycl::access::decorated::no>();
@@ -225,7 +253,7 @@ sycl::event k_gxmm(sycl::queue & q, const WRef w, int cols, int rows_e, const XT
             auto pB = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sb_h);
             for (int k0 = 0; k0 < cols; k0 += GK) {
                 // activations: 8 consecutive values per item (cols is a multiple of 8)
-                for (int i = t; i < GT * GK / 8; i += WG) {
+                for (int i = t; i < GT_ * GK / 8; i += WG) {
                     const int u = i / (GK / 8), c = k0 + (i % (GK / 8)) * 8;
                     sycl::vec<sycl::half, 8> v8(0.0f);
                     if (u < nb && c < cols) {
@@ -250,14 +278,14 @@ sycl::event k_gxmm(sycl::queue & q, const WRef w, int cols, int rows_e, const XT
                     for (int item = t; item < GR * (GK / 32); item += WG) {
                         const int n = item % GR, st = item / GR;
                         if (k0 + st * 32 < cols && !(dbg & 1))
-                            iq1s_part_packed(row_of(w, (size_t) e * rows_e + grow(n)), k0 / 32 + st,
+                            iq1s_part_packed(row_of(w, (size_t) e_local * rows_e + grow(n)), k0 / 32 + st,
                                              [&](int c, float v0, float v1) { sB[((c - k0) / 2) * GR + n] = Half2((sycl::half) v0, (sycl::half) v1); }, tb);
                     }
                 } else {
                     for (int item = t; item < GR * (GK / V); item += WG) {
                         const int n = item % GR, st = item / GR;  // consecutive threads: consecutive rows (conflict-free)
                         if (k0 + st * V < cols && !(dbg & 1))
-                            step_decode_packed<T>(row_of(w, (size_t) e * rows_e + grow(n)), k0 / V + st,
+                            step_decode_packed<T>(row_of(w, (size_t) e_local * rows_e + grow(n)), k0 / V + st,
                                                   [&](int c, float v0, float v1) { sB[((c - k0) / 2) * GR + n] = Half2((sycl::half) v0, (sycl::half) v1); }, tb);
                     }
                 }
@@ -265,9 +293,9 @@ sycl::event k_gxmm(sycl::queue & q, const WRef w, int cols, int rows_e, const XT
                 for (int kk = 0; kk < GK && !(dbg & 2); kk += 16) {
                     xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::b, 16, 16, xmx::layout::ext_intel_packed> mb;
                     xmx::joint_matrix_load(sg, mb, pB + kk * GR + sn * 32, 2 * GR);
-                    for (int m = 0; m < GMT; ++m) {
+                    for (int m = 0; m < GMT_; ++m) {
                         xmx::joint_matrix<sycl::sub_group, sycl::half, xmx::use::a, 8, 16, xmx::layout::row_major> ma;
-                        xmx::joint_matrix_load(sg, ma, pA + (sm * GMT + m) * 8 * GK + kk, GK);
+                        xmx::joint_matrix_load(sg, ma, pA + (sm * GMT_ + m) * 8 * GK + kk, GK);
                         xmx::joint_matrix_mad(sg, acc[m], ma, mb, acc[m]);
                     }
                 }
@@ -275,15 +303,15 @@ sycl::event k_gxmm(sycl::queue & q, const WRef w, int cols, int rows_e, const XT
             }
             float * sCg = reinterpret_cast<float *>(sb_h);
             auto pC = sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(sCg);
-            for (int m = 0; m < GMT; ++m) xmx::joint_matrix_store(sg, acc[m], pC + (sgid * GMT + m) * 128, 16, xmx::layout::row_major);
+            for (int m = 0; m < GMT_; ++m) xmx::joint_matrix_store(sg, acc[m], pC + (sgid * GMT_ + m) * 128, 16, xmx::layout::row_major);
             sycl::group_barrier(it.get_group());
             const float es = escale ? escale[e] : 1.0f;
             auto cval = [&](int u, int n) {
-                const int sgo = (u / (8 * GMT)) * GNS + n / 16, m = (u / 8) % GMT;
-                return sCg[(sgo * GMT + m) * 128 + (u % 8) * 16 + n % 16];
+                const int sgo = (u / (8 * GMT_)) * GNS + n / 16, m = (u / 8) % GMT_;
+                return sCg[(sgo * GMT_ + m) * 128 + (u % 8) * 16 + n % 16];
             };
             if constexpr (MODE == GX_SITU) {
-                for (int i = t; i < GT * (GR / 2); i += WG) {
+                for (int i = t; i < GT_ * (GR / 2); i += WG) {
                     const int u = i / (GR / 2), n = i % (GR / 2);
                     if (u >= nb) continue;
                     const int pr = pairs[first + u];
@@ -292,7 +320,7 @@ sycl::event k_gxmm(sycl::queue & q, const WRef w, int cols, int rows_e, const XT
                     o.act[(size_t) pr * o.nff + rt * (GR / 2) + n] = (sycl::half) (a * (o.lb > 0.0f ? o.lb * sycl::tanh(uu / o.lb) : uu));
                 }
             } else {
-                for (int i = t; i < GT * GR; i += WG) {
+                for (int i = t; i < GT_ * GR; i += WG) {
                     const int u = i / GR, n = i % GR;
                     if (u >= nb) continue;
                     const int pr = pairs[first + u];
@@ -503,7 +531,7 @@ static BJob bjob(const W & w, const float * x, size_t xs, float * y, size_t ys, 
     return j;
 }
 
-void FastEngine::bvisit(const Visit & v, int n, int pos0) {
+void FastEngine::bvisit_pre_moe(const Visit & v, int n, int pos0) {
     const Hparams & h = hp_;
     const LayerW & L = m_.layers[v.ip];
     const bool swa = h.is_swa[v.ip];
@@ -513,36 +541,6 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
     const size_t TD = (size_t) TB_ * D;  // one [TB][D] array
     auto store = [&](int id) { return bstore_ + (size_t) id * TD; };
     const W * norms[3] = {swa ? &L.attn_norm : &L.q_inp_norm, swa ? &L.attn_norm : &L.k_inp_norm, swa ? &L.attn_norm : &L.v_inp_norm};
-
-    // Dedicated Blitter Copy Engine (BCS) async H2D staging of offloaded experts:
-    // overlaps gate_up DMA with attention + mix + router, and (when both fit in stage_pool_)
-    // overlaps down DMA with gate_up XMX compute.
-    bool bcs_gu = false, bcs_dn = false;
-    W wg_staged{}, wd_staged{};
-    sycl::event ev_gu_ready, ev_dn_ready;
-    size_t gu_bytes = 0, off_dn = 0;
-    if (bcs_ && bcs_->ok() && !profile && use_xmx && v.ip < (int) m_.offloaded.size() && m_.offloaded[v.ip] && stage_pool_) {
-        gu_bytes = BcsQueue::tensor_bytes(L.gate_up);
-        const size_t dn_bytes = BcsQueue::tensor_bytes(L.down);
-        off_dn = (gu_bytes + 255) & ~size_t(255);
-        if (gu_bytes <= stage_bytes_) {
-            if (bcs_->avail() < 4) {
-                q_.wait();
-                bcs_reset();
-            }
-            const sycl::event * w0 = has_wg_free_ ? &ev_wg_free_ : nullptr;
-            const sycl::event * w1 = (has_wd_free_ && gu_bytes > prev_wd_off_) ? &ev_wd_free_ : nullptr;
-            ev_gu_ready = bcs_->copy_tensor_async(L.gate_up, stage_pool_, w0, w1, wg_staged);
-            staged_ = true;
-            bcs_gu = true;
-            if (off_dn + dn_bytes <= stage_bytes_) {
-                const sycl::event * d0 = has_wd_free_ ? &ev_wd_free_ : nullptr;
-                const sycl::event * d1 = (has_wg_free_ && off_dn < prev_gu_end_) ? &ev_wg_free_ : nullptr;
-                ev_dn_ready = bcs_->copy_tensor_async(L.down, stage_pool_ + off_dn, d0, d1, wd_staged);
-                bcs_dn = true;
-            }
-        }
-    }
 
     if (v.restart >= 0) {
         BMix a;
@@ -1137,8 +1135,130 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                 wts[tok * nu + rank] = p / (sum + 1e-20f) * ws;
             }
         }));
-        int32_t * pairs = bpairs_, * tiles = btiles_;
-        const int tsz = use_xmx ? GT : B;
+    }
+}
+
+void FastEngine::bvisit(const Visit & v, int n, int pos0) {
+    const Hparams & h = hp_;
+    const LayerW & L = m_.layers[v.ip];
+    const int nkv = h.n_head_kv, kvw = nkv * HD;
+    const bool offloaded = v.ip < (int) m_.offloaded.size() && m_.offloaded[v.ip];
+
+    // Dedicated Blitter Copy Engine (BCS) async H2D staging of offloaded experts:
+    // - When monolithic dual-buffer (gate_up + down) fits in stage_pool_, use zero-overhead monolithic dual-buffer BCS.
+    // - Otherwise (e.g. 688.5 MiB Q8_0 layers at 128K), activate conditional P2 per-expert ping-pong BCS streaming
+    //   (2 x <=128 MiB slots) so every offloaded layer stays in VRAM and overlaps DMA with XMX compute.
+    static const bool bcs_stream_on = !getenv("ARCANE_BCS_STREAM") || std::atoi(getenv("ARCANE_BCS_STREAM")) != 0;
+    bool bcs_stream = false;
+    int stream_per = 0;
+    size_t slot_bytes = 0;
+    W slot_gu[2]{}, slot_dn[2]{};
+    sycl::event ev_slot_ready[2];
+    bool bcs_gu = false, bcs_dn = false;
+    W wg_staged{}, wd_staged{};
+    sycl::event ev_gu_ready, ev_dn_ready;
+    size_t gu_bytes = 0, off_dn = 0;
+    if (offloaded) gu_bytes = BcsQueue::tensor_bytes(L.gate_up);
+    if (bcs_ && bcs_->ok() && !profile && use_xmx && offloaded && stage_pool_) {
+        const size_t dn_bytes = BcsQueue::tensor_bytes(L.down);
+        off_dn = (gu_bytes + 255) & ~size_t(255);
+        if (off_dn + dn_bytes <= stage_bytes_) {
+            if (bcs_->avail() < 4) {
+                q_.wait();
+                bcs_reset();
+            }
+            const sycl::event * w0 = nullptr, * w1 = nullptr;
+            const sycl::event * d0 = nullptr, * d1 = nullptr;
+            if (has_slot_free_[0] || has_slot_free_[1]) {
+                w0 = has_slot_free_[0] ? &ev_slot_free_[0] : &ev_slot_free_[1];
+                w1 = (has_slot_free_[0] && has_slot_free_[1]) ? &ev_slot_free_[1] : nullptr;
+                d0 = w0;
+                d1 = w1;
+            } else {
+                w0 = has_wg_free_ ? &ev_wg_free_ : nullptr;
+                w1 = (has_wd_free_ && gu_bytes > prev_wd_off_) ? &ev_wd_free_ : nullptr;
+                d0 = has_wd_free_ ? &ev_wd_free_ : nullptr;
+                d1 = (has_wg_free_ && off_dn < prev_gu_end_) ? &ev_wg_free_ : nullptr;
+            }
+            ev_gu_ready = bcs_->copy_tensor_async(L.gate_up, stage_pool_, w0, w1, wg_staged);
+            ev_dn_ready = bcs_->copy_tensor_async(L.down, stage_pool_ + off_dn, d0, d1, wd_staged);
+            has_slot_free_[0] = false;
+            has_slot_free_[1] = false;
+            staged_ = true;
+            bcs_gu = true;
+            bcs_dn = true;
+        } else {
+            const size_t epb = BcsQueue::expert_pair_bytes(L.gate_up, L.down);
+            const size_t max_slot = std::min<size_t>(stage_bytes_ / 2, 128ULL << 20) & ~size_t(255);
+            if (bcs_stream_on && epb > 0 && max_slot >= epb + 2048) {
+                stream_per = std::min(h.n_expert, (int) ((max_slot - 2048) / epb));
+                if (stream_per >= 1) {
+                    const int nbatches = (h.n_expert + stream_per - 1) / stream_per;
+                    if (bcs_->avail() < (uint32_t) (nbatches + 4)) {
+                        q_.wait();
+                        bcs_reset();
+                    }
+                    slot_bytes = max_slot;
+                    const bool from_mono = has_wg_free_ || has_wd_free_;
+                    const sycl::event * mw0 = has_wg_free_ ? &ev_wg_free_ : (has_wd_free_ ? &ev_wd_free_ : nullptr);
+                    const sycl::event * mw1 = (has_wg_free_ && has_wd_free_) ? &ev_wd_free_ : nullptr;
+                    const int init_b = std::min(2, nbatches);
+                    for (int b = 0; b < init_b; ++b) {
+                        const int e0 = b * stream_per;
+                        const int cnt = std::min(stream_per, h.n_expert - e0);
+                        const sycl::event * sw0 = from_mono ? mw0 : (has_slot_free_[b] ? &ev_slot_free_[b] : nullptr);
+                        const sycl::event * sw1 = from_mono ? mw1 : nullptr;
+                        ev_slot_ready[b] = bcs_->copy_expert_slice_async(
+                            L.gate_up, L.down, e0, cnt, stage_pool_ + (size_t) b * slot_bytes,
+                            sw0, sw1, slot_gu[b], slot_dn[b]);
+                    }
+                    has_wg_free_ = false;
+                    has_wd_free_ = false;
+                    prev_gu_end_ = 0;
+                    prev_wd_off_ = 0;
+                    if (from_mono) {
+                        has_slot_free_[0] = false;
+                        has_slot_free_[1] = false;
+                    }
+                    staged_ = true;
+                    bcs_stream = true;
+                }
+            }
+            if (!bcs_stream && gu_bytes <= stage_bytes_) {
+                if (bcs_->avail() < 4) {
+                    q_.wait();
+                    bcs_reset();
+                }
+                const sycl::event * w0 = nullptr, * w1 = nullptr;
+                if (has_slot_free_[0] || has_slot_free_[1]) {
+                    w0 = has_slot_free_[0] ? &ev_slot_free_[0] : &ev_slot_free_[1];
+                    w1 = (has_slot_free_[0] && has_slot_free_[1]) ? &ev_slot_free_[1] : nullptr;
+                } else {
+                    w0 = has_wg_free_ ? &ev_wg_free_ : nullptr;
+                    w1 = (has_wd_free_ && gu_bytes > prev_wd_off_) ? &ev_wd_free_ : nullptr;
+                }
+                ev_gu_ready = bcs_->copy_tensor_async(L.gate_up, stage_pool_, w0, w1, wg_staged);
+                has_slot_free_[0] = false;
+                has_slot_free_[1] = false;
+                staged_ = true;
+                bcs_gu = true;
+            }
+        }
+    }
+
+    bvisit_pre_moe(v, n, pos0);
+
+    // P3: Adaptive GT=32 for small chunks (<=24 pairs/expert avg) ONLY when weights reside/stage in VRAM (never PCIe fallback).
+    static const int adaptive_gt_env = getenv("ARCANE_ADAPTIVE_GT") ? atoi(getenv("ARCANE_ADAPTIVE_GT")) : 1;
+    const bool weights_in_vram = !offloaded || bcs_stream || bcs_gu || (stage_pool_ && gu_bytes <= stage_bytes_);
+    const bool use_gt32 = use_xmx && adaptive_gt_env && weights_in_vram && (n * h.n_used <= 24 * h.n_expert) &&
+                          supports_gt32(L.gate_up.ktype) && supports_gt32(L.down.ktype);
+    const int gtsz = use_gt32 ? 32 : GT;
+    {
+        const int ne = h.n_expert, nu = h.n_used;
+        const int32_t * ids = bids_;
+        int32_t * pairs = bpairs_, * tiles = btiles_, * toff = btile_off_;
+        const int tsz = use_xmx ? gtsz : B;
         P("b_group", q_.single_task([=]() {
             int cnt[256], off[257];
             for (int e = 0; e < ne; ++e) cnt[e] = 0;
@@ -1151,18 +1271,87 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
                 pairs[off[e] + cnt[e]++] = i;  // pair index = token * nu + k
             }
             int nt = 0;  // tiles: (expert, first pair, count)
-            for (int e = 0; e < ne; ++e)
+            for (int e = 0; e < ne; ++e) {
+                toff[e] = nt;
                 for (int s = off[e]; s < off[e + 1]; s += tsz) {
                     tiles[1 + 3 * nt + 0] = e;
                     tiles[1 + 3 * nt + 1] = s;
                     tiles[1 + 3 * nt + 2] = sycl::min(tsz, off[e + 1] - s);
                     ++nt;
                 }
+            }
+            toff[ne] = nt;
             tiles[0] = nt;
         }));
     }
-    const int max_tiles = n * h.n_used / (use_xmx ? GT : B) + h.n_expert;
+    const int max_tiles = n * h.n_used / (use_xmx ? gtsz : B) + h.n_expert;
     static const int gx_dbg = getenv("INK_EXP_SKIP") ? atoi(getenv("INK_EXP_SKIP")) : 0;  // 1: skip decode, 2: skip XMX  // A/B switch for the transposed expert kernel
+    if (use_xmx && bcs_stream) {
+        const int nff = h.n_ff, nu = h.n_used, ne = h.n_expert;
+        if ((int) L.gate_up.ne[1] != 2 * nff || nff % (GR / 2)) throw std::runtime_error("prefill: gate-up shape does not fit the fused kernel");
+        GxOut og;
+        og.act = bact_;
+        og.nff = nff;
+        og.beta = h.situ_beta;
+        og.lb = h.situ_lb;
+        GxOut od;
+        od.y = bo_;
+        od.ys = D;
+        od.tdiv = nu;
+        P("b_down", q_.memset(bo_, 0, (size_t) n * D * sizeof(float)));
+        const int nbatches = (ne + stream_per - 1) / stream_per;
+        for (int b = 0; b < nbatches; ++b) {
+            const int slot = b & 1;
+            const int e0 = b * stream_per;
+            const int e1 = std::min(e0 + stream_per, ne);
+            const int max_bt = n * nu / gtsz + (e1 - e0);
+            q_.ext_oneapi_submit_barrier({ev_slot_ready[slot]});
+            const W wg = slot_gu[slot];
+            const W wd = slot_dn[slot];
+            if (use_gt32) {
+                dispatch_gt32_type(wg.ktype, [&](auto tag) {
+                    P("b_gate_up", k_gxmm<decltype(tag)::value, GX_SITU, float, 32>(q_, wref(wg), (int) wg.ne[0], (int) wg.ne[1], bf_, D, nu, bpairs_, btiles_,
+                                                                                    max_bt, L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, nullptr, og, gx_dbg,
+                                                                                    btile_off_, e0, e1));
+                });
+            } else {
+                dispatch_type(wg.ktype, [&](auto tag) {
+                    P("b_gate_up", k_gxmm<decltype(tag)::value, GX_SITU, float, GT>(q_, wref(wg), (int) wg.ne[0], (int) wg.ne[1], bf_, D, nu, bpairs_, btiles_,
+                                                                                    max_bt, L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, nullptr, og, gx_dbg,
+                                                                                    btile_off_, e0, e1));
+                });
+            }
+            sycl::event ev_wd_done;
+            if (use_gt32) {
+                dispatch_gt32_type(wd.ktype, [&](auto tag) {
+                    ev_wd_done = k_gxmm<decltype(tag)::value, GX_ADD, sycl::half, 32>(q_, wref(wd), (int) wd.ne[0], D, bact_, nff, 1, bpairs_, btiles_,
+                                                                                      max_bt, L.down_s.ok() ? L.down_s.f32() : nullptr, bwts_, od, gx_dbg,
+                                                                                      btile_off_, e0, e1);
+                    P("b_down", ev_wd_done);
+                });
+            } else {
+                dispatch_type(wd.ktype, [&](auto tag) {
+                    ev_wd_done = k_gxmm<decltype(tag)::value, GX_ADD, sycl::half, GT>(q_, wref(wd), (int) wd.ne[0], D, bact_, nff, 1, bpairs_, btiles_,
+                                                                                      max_bt, L.down_s.ok() ? L.down_s.f32() : nullptr, bwts_, od, gx_dbg,
+                                                                                      btile_off_, e0, e1);
+                    P("b_down", ev_wd_done);
+                });
+            }
+            ev_slot_free_[slot] = ev_wd_done;
+            has_slot_free_[slot] = true;
+            const int next_b = b + 2;
+            if (next_b < nbatches) {
+                const int ne0 = next_b * stream_per;
+                const int ncnt = std::min(stream_per, ne - ne0);
+                ev_slot_ready[slot] = bcs_->copy_expert_slice_async(
+                    L.gate_up, L.down, ne0, ncnt, stage_pool_ + (size_t) slot * slot_bytes,
+                    &ev_slot_free_[slot], nullptr, slot_gu[slot], slot_dn[slot]);
+            }
+        }
+        P("b_conv", k_bconv_res(q_, bo_, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, bxb_, bxa_, false, n));
+        bhist("b_conv", bo_, D, v.slot, 2 * kvw + D, D, n);
+        return;
+    }
     if (use_xmx) {
         // gate-up on XMX into a scratch [pair][2 n_ff], then SITU; down on XMX weighted per pair; per-token sum
         W wg{};
@@ -1180,11 +1369,19 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         og.beta = h.situ_beta;
         og.lb = h.situ_lb;
         sycl::event ev_gu_done;
-        dispatch_type(wg.ktype, [&](auto tag) {
-            ev_gu_done = k_gxmm<decltype(tag)::value, GX_SITU, float>(q_, wref(wg), (int) wg.ne[0], (int) wg.ne[1], bf_, D, nu, bpairs_, btiles_,
-                                                                     max_tiles, L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, nullptr, og, gx_dbg);
-            P("b_gate_up", ev_gu_done);
-        });
+        if (use_gt32) {
+            dispatch_gt32_type(wg.ktype, [&](auto tag) {
+                ev_gu_done = k_gxmm<decltype(tag)::value, GX_SITU, float, 32>(q_, wref(wg), (int) wg.ne[0], (int) wg.ne[1], bf_, D, nu, bpairs_, btiles_,
+                                                                              max_tiles, L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, nullptr, og, gx_dbg);
+                P("b_gate_up", ev_gu_done);
+            });
+        } else {
+            dispatch_type(wg.ktype, [&](auto tag) {
+                ev_gu_done = k_gxmm<decltype(tag)::value, GX_SITU, float, GT>(q_, wref(wg), (int) wg.ne[0], (int) wg.ne[1], bf_, D, nu, bpairs_, btiles_,
+                                                                              max_tiles, L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, nullptr, og, gx_dbg);
+                P("b_gate_up", ev_gu_done);
+            });
+        }
         W wd{};
         if (bcs_dn) {
             ev_wg_free_ = ev_gu_done;
@@ -1201,11 +1398,19 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
         od.tdiv = nu;
         P("b_down", q_.memset(bo_, 0, (size_t) n * D * sizeof(float)));
         sycl::event ev_wd_done;
-        dispatch_type(wd.ktype, [&](auto tag) {
-            ev_wd_done = k_gxmm<decltype(tag)::value, GX_ADD, sycl::half>(q_, wref(wd), (int) wd.ne[0], D, bact_, nff, 1, bpairs_, btiles_, max_tiles,
-                                                                          L.down_s.ok() ? L.down_s.f32() : nullptr, bwts_, od, gx_dbg);
-            P("b_down", ev_wd_done);
-        });
+        if (use_gt32) {
+            dispatch_gt32_type(wd.ktype, [&](auto tag) {
+                ev_wd_done = k_gxmm<decltype(tag)::value, GX_ADD, sycl::half, 32>(q_, wref(wd), (int) wd.ne[0], D, bact_, nff, 1, bpairs_, btiles_, max_tiles,
+                                                                                  L.down_s.ok() ? L.down_s.f32() : nullptr, bwts_, od, gx_dbg);
+                P("b_down", ev_wd_done);
+            });
+        } else {
+            dispatch_type(wd.ktype, [&](auto tag) {
+                ev_wd_done = k_gxmm<decltype(tag)::value, GX_ADD, sycl::half, GT>(q_, wref(wd), (int) wd.ne[0], D, bact_, nff, 1, bpairs_, btiles_, max_tiles,
+                                                                                  L.down_s.ok() ? L.down_s.f32() : nullptr, bwts_, od, gx_dbg);
+                P("b_down", ev_wd_done);
+            });
+        }
         if (bcs_dn) {
             ev_wd_free_ = ev_wd_done;
             has_wd_free_ = true;
@@ -1320,11 +1525,11 @@ void FastEngine::bvisit(const Visit & v, int n, int pos0) {
 // Prompt path, offloaded layer: copy the whole expert tensor into VRAM with the copy engine (14 GB/s on a
 // B580 against ~8.6 GB/s for kernels reading pinned RAM directly), into the hot-expert cache's memory, which
 // is refilled after the prompt. Falls back to reading RAM when the tensor does not fit.
-W FastEngine::stage(const W & w, int ip) {
+W FastEngine::stage_cap(const W & w, int ip, size_t cap) {
     if (ip >= (int) m_.offloaded.size() || !m_.offloaded[ip] || !stage_pool_) return w;
     const size_t rows = (size_t) w.ne[1] * w.ne[2];
     const size_t b0 = rows * w.row_bytes, b1 = w.aux ? rows * w.aux_row_bytes : 0, b2 = w.aux2 ? rows * w.aux2_row_bytes : 0;
-    if (b0 + b1 + b2 > stage_bytes_) return w;
+    if (b0 + b1 + b2 > cap) return w;
     W s = w;
     uint8_t * d = stage_pool_;
     P("b_stage", q_.memcpy(d, w.p, b0));
@@ -1340,6 +1545,8 @@ W FastEngine::stage(const W & w, int ip) {
     staged_ = true;
     return s;
 }
+
+W FastEngine::stage(const W & w, int ip) { return stage_cap(w, ip, stage_bytes_); }
 
 void FastEngine::embed(int n) {
     const Hparams & h = hp_;
@@ -1464,11 +1671,445 @@ void FastEngine::commit(int keep) {
     vn_ = 0;
 }
 
+bool FastEngine::prefill_macro(const std::vector<int> & tokens, int pos0) {
+    static const int max_cap = [] {
+        const char * e = std::getenv("ARCANE_PREFILL_MACRO");
+        return e ? std::atoi(e) : 4096;
+    }();
+    static const bool bcs_stream_on = !std::getenv("ARCANE_BCS_STREAM") || std::atoi(std::getenv("ARCANE_BCS_STREAM")) != 0;
+    if (max_cap <= 0 || !use_xmx || bhook || verify_ || profile || tgt_feats_ || !stage_pool_) return false;
+    if (tokens.size() < (size_t) (2 * TB_)) return false;
+
+    const Hparams & h = hp_;
+    const auto & vs = m_.schedule.visits;
+    const int prelude_end = m_.schedule.prelude_end;
+    const int coda_start = prelude_end + h.n_pass * h.n_core();
+    if (prelude_end <= 0 || coda_start > (int) vs.size()) return false;
+
+    bool any_outer_off = false;
+    size_t min_off_gu = SIZE_MAX;
+    size_t max_epb = 0;
+    for (int ip = 0; ip < h.n_layer; ++ip) {
+        const bool is_core = (ip >= h.loop_start && ip < h.loop_end);
+        const bool off = ip < (int) m_.offloaded.size() && m_.offloaded[ip];
+        if (is_core && off) return false;  // macro assumes core layers are GPU-resident
+        if (!is_core && off) {
+            any_outer_off = true;
+            min_off_gu = std::min(min_off_gu, BcsQueue::tensor_bytes(m_.layers[ip].gate_up));
+            max_epb = std::max(max_epb, BcsQueue::expert_pair_bytes(m_.layers[ip].gate_up, m_.layers[ip].down));
+        }
+    }
+    if (!any_outer_off || min_off_gu == SIZE_MAX) return false;
+
+    // P1 x P2 synergy: when conditional BCS ping-pong streaming is available, we only need 2 ping-pong slots
+    // (>= 192 MiB total) instead of a full 364.5 MiB monolithic gate_up reserve, unlocking M=4096 even at 128K!
+    size_t min_stage_req = min_off_gu;
+    if (bcs_stream_on && bcs_ && bcs_->ok() && max_epb > 0) {
+        min_stage_req = std::min(min_off_gu, std::max<size_t>(192ULL << 20, 2 * (max_epb + 4096)));
+    }
+
+    // Compact mapping of only the bstore_ vector IDs touched outside the core loop.
+    std::vector<int> outer_slot(std::max(1, m_.schedule.n_vectors), -1);
+    std::vector<int> prelude_pushed, coda_pushed;
+    auto mark = [&](int id) {
+        if (id >= 0 && outer_slot[id] < 0) outer_slot[id] = 0;
+    };
+    for (int i = 0; i < prelude_end; ++i) {
+        for (int b : vs[i].blocks) mark(b);
+        if (vs[i].push >= 0) {
+            mark(vs[i].push);
+            prelude_pushed.push_back(vs[i].push);
+        }
+    }
+    for (int i = coda_start; i < (int) vs.size(); ++i) {
+        for (int b : vs[i].blocks) mark(b);
+        if (vs[i].push >= 0) {
+            mark(vs[i].push);
+            coda_pushed.push_back(vs[i].push);
+        }
+    }
+    for (int b : m_.schedule.out_blocks) mark(b);
+    int n_outer = 0;
+    for (int & s : outer_slot)
+        if (s == 0) s = n_outer++;
+    std::vector<int> core_to_coda;
+    for (int id = 0; id < (int) outer_slot.size(); ++id) {
+        if (outer_slot[id] < 0) continue;
+        const bool in_pre = std::find(prelude_pushed.begin(), prelude_pushed.end(), id) != prelude_pushed.end();
+        const bool in_coda = std::find(coda_pushed.begin(), coda_pushed.end(), id) != coda_pushed.end();
+        if (!in_pre && !in_coda) core_to_coda.push_back(id);
+    }
+
+    auto align256 = [](size_t n) { return (n + 255) & ~size_t(255); };
+    const int ne = h.n_expert, nu = h.n_used, nff = h.n_ff;
+    auto calc_macro_bytes = [&](int M) {
+        size_t sz = 0;
+        sz += align256((size_t) M * D * sizeof(float));                        // m_xa
+        sz += align256((size_t) M * D * sizeof(float));                        // m_xb
+        sz += align256((size_t) M * D * sizeof(float));                        // m_bf
+        sz += align256((size_t) M * D * sizeof(float));                        // m_bo
+        sz += align256((size_t) n_outer * M * D * sizeof(sycl::half));         // m_store
+        sz += align256((size_t) M * nu * nff * sizeof(sycl::half));            // m_act
+        sz += align256((size_t) M * nu * sizeof(int32_t));                     // m_ids
+        sz += align256((size_t) M * nu * sizeof(float));                       // m_wts
+        sz += align256((size_t) M * nu * sizeof(int32_t));                     // m_pairs
+        sz += align256(((size_t) M * nu / GT + ne) * 3 * sizeof(int32_t) + 4); // m_tiles
+        return sz;
+    };
+
+    int max_m = 0;
+    for (int cand : {4096, 2048, 1024, 512}) {
+        int m = std::min(cand, std::min(max_cap, (int) tokens.size()));
+        if (m < 2 * TB_) continue;
+        if (calc_macro_bytes(m) + min_stage_req <= stage_bytes_) {
+            max_m = m;
+            break;
+        }
+    }
+    if (max_m < 2 * TB_) return false;
+
+    const size_t mb = calc_macro_bytes(max_m);
+    const size_t stage_avail = (stage_bytes_ - mb) & ~size_t(255);
+    uint8_t * cur = stage_pool_ + stage_avail;
+    auto carve = [&](size_t bytes) {
+        uint8_t * p = cur;
+        cur += align256(bytes);
+        return p;
+    };
+    float * m_xa = (float *) carve((size_t) max_m * D * sizeof(float));
+    float * m_xb = (float *) carve((size_t) max_m * D * sizeof(float));
+    float * m_bf = (float *) carve((size_t) max_m * D * sizeof(float));
+    float * m_bo = (float *) carve((size_t) max_m * D * sizeof(float));
+    sycl::half * m_store = (sycl::half *) carve((size_t) n_outer * max_m * D * sizeof(sycl::half));
+    sycl::half * m_act = (sycl::half *) carve((size_t) max_m * nu * nff * sizeof(sycl::half));
+    int32_t * m_ids = (int32_t *) carve((size_t) max_m * nu * sizeof(int32_t));
+    float * m_wts = (float *) carve((size_t) max_m * nu * sizeof(float));
+    int32_t * m_pairs = (int32_t *) carve((size_t) max_m * nu * sizeof(int32_t));
+    int32_t * m_tiles = (int32_t *) carve(((size_t) max_m * nu / GT + ne) * 3 * sizeof(int32_t) + 4);
+    staged_ = true;
+
+    static int last_logged_m = -1;
+    static size_t last_logged_sa = 0;
+    if (max_m != last_logged_m || stage_avail != last_logged_sa) {
+        last_logged_m = max_m;
+        last_logged_sa = stage_avail;
+        std::fprintf(stderr, "macro_prefill: active (M=%d, macro=%zu MiB, stage_avail=%zu MiB, outer_blocks=%d)\n",
+                     max_m, mb >> 20, stage_avail >> 20, n_outer);
+    }
+
+    const size_t TD = (size_t) TB_ * D;
+    const int nkv = h.n_head_kv, kvw = nkv * HD;
+
+    auto macro_outer_visit = [&](const Visit & v, int M, int p0_macro) {
+        const LayerW & L = m_.layers[v.ip];
+        const size_t MD = (size_t) M * D;
+        const bool offloaded = v.ip < (int) m_.offloaded.size() && m_.offloaded[v.ip];
+
+        // Async BCS prefetch of this outer layer's offloaded MoE weights while Phase 1 runs M/TB_ attention micro-chunks:
+        // - Monolithic dual-buffer BCS if gate_up + down fit in stage_avail.
+        // - Conditional P2 ping-pong BCS streaming (2 x <=128 MiB slots) otherwise.
+        bool bcs_stream = false;
+        int stream_per = 0;
+        size_t slot_bytes = 0;
+        W slot_gu[2]{}, slot_dn[2]{};
+        sycl::event ev_slot_ready[2];
+        bool bcs_gu = false, bcs_dn = false;
+        W wg_staged{}, wd_staged{};
+        sycl::event ev_gu_ready, ev_dn_ready;
+        size_t gu_bytes = 0, off_dn = 0;
+        if (bcs_ && bcs_->ok() && offloaded) {
+            gu_bytes = BcsQueue::tensor_bytes(L.gate_up);
+            const size_t dn_bytes = BcsQueue::tensor_bytes(L.down);
+            off_dn = align256(gu_bytes);
+            if (off_dn + dn_bytes <= stage_avail) {
+                if (bcs_->avail() < 4) {
+                    q_.wait();
+                    bcs_reset();
+                }
+                const sycl::event * w0 = nullptr, * w1 = nullptr;
+                const sycl::event * d0 = nullptr, * d1 = nullptr;
+                if (has_slot_free_[0] || has_slot_free_[1]) {
+                    w0 = has_slot_free_[0] ? &ev_slot_free_[0] : &ev_slot_free_[1];
+                    w1 = (has_slot_free_[0] && has_slot_free_[1]) ? &ev_slot_free_[1] : nullptr;
+                    d0 = w0;
+                    d1 = w1;
+                } else {
+                    w0 = has_wg_free_ ? &ev_wg_free_ : nullptr;
+                    w1 = (has_wd_free_ && gu_bytes > prev_wd_off_) ? &ev_wd_free_ : nullptr;
+                    d0 = has_wd_free_ ? &ev_wd_free_ : nullptr;
+                    d1 = (has_wg_free_ && off_dn < prev_gu_end_) ? &ev_wg_free_ : nullptr;
+                }
+                ev_gu_ready = bcs_->copy_tensor_async(L.gate_up, stage_pool_, w0, w1, wg_staged);
+                ev_dn_ready = bcs_->copy_tensor_async(L.down, stage_pool_ + off_dn, d0, d1, wd_staged);
+                has_slot_free_[0] = false;
+                has_slot_free_[1] = false;
+                bcs_gu = true;
+                bcs_dn = true;
+            } else {
+                const size_t epb = BcsQueue::expert_pair_bytes(L.gate_up, L.down);
+                const size_t max_slot = std::min<size_t>(stage_avail / 2, 128ULL << 20) & ~size_t(255);
+                if (bcs_stream_on && epb > 0 && max_slot >= epb + 2048) {
+                    stream_per = std::min(ne, (int) ((max_slot - 2048) / epb));
+                    if (stream_per >= 1) {
+                        const int nbatches = (ne + stream_per - 1) / stream_per;
+                        if (bcs_->avail() < (uint32_t) (nbatches + 4)) {
+                            q_.wait();
+                            bcs_reset();
+                        }
+                        slot_bytes = max_slot;
+                        const bool from_mono = has_wg_free_ || has_wd_free_;
+                        const sycl::event * mw0 = has_wg_free_ ? &ev_wg_free_ : (has_wd_free_ ? &ev_wd_free_ : nullptr);
+                        const sycl::event * mw1 = (has_wg_free_ && has_wd_free_) ? &ev_wd_free_ : nullptr;
+                        const int init_b = std::min(2, nbatches);
+                        for (int b = 0; b < init_b; ++b) {
+                            const int e0 = b * stream_per;
+                            const int cnt = std::min(stream_per, ne - e0);
+                            const sycl::event * sw0 = from_mono ? mw0 : (has_slot_free_[b] ? &ev_slot_free_[b] : nullptr);
+                            const sycl::event * sw1 = from_mono ? mw1 : nullptr;
+                            ev_slot_ready[b] = bcs_->copy_expert_slice_async(
+                                L.gate_up, L.down, e0, cnt, stage_pool_ + (size_t) b * slot_bytes,
+                                sw0, sw1, slot_gu[b], slot_dn[b]);
+                        }
+                        has_wg_free_ = false;
+                        has_wd_free_ = false;
+                        prev_gu_end_ = 0;
+                        prev_wd_off_ = 0;
+                        if (from_mono) {
+                            has_slot_free_[0] = false;
+                            has_slot_free_[1] = false;
+                        }
+                        bcs_stream = true;
+                    }
+                }
+                if (!bcs_stream && gu_bytes <= stage_avail) {
+                    if (bcs_->avail() < 4) {
+                        q_.wait();
+                        bcs_reset();
+                    }
+                    const sycl::event * w0 = nullptr, * w1 = nullptr;
+                    if (has_slot_free_[0] || has_slot_free_[1]) {
+                        w0 = has_slot_free_[0] ? &ev_slot_free_[0] : &ev_slot_free_[1];
+                        w1 = (has_slot_free_[0] && has_slot_free_[1]) ? &ev_slot_free_[1] : nullptr;
+                    } else {
+                        w0 = has_wg_free_ ? &ev_wg_free_ : nullptr;
+                        w1 = (has_wd_free_ && gu_bytes > prev_wd_off_) ? &ev_wd_free_ : nullptr;
+                    }
+                    ev_gu_ready = bcs_->copy_tensor_async(L.gate_up, stage_pool_, w0, w1, wg_staged);
+                    has_slot_free_[0] = false;
+                    has_slot_free_[1] = false;
+                    bcs_gu = true;
+                }
+            }
+        }
+
+        // Phase 1: Attention + post-attn conv + FFN mix + router across all M tokens in chronological TB_ micro-chunks.
+        for (int off = 0; off < M; off += TB_) {
+            const int n = std::min(TB_, M - off);
+            q_.memcpy(bxa_, m_xa + (size_t) off * D, (size_t) n * D * sizeof(float));
+            for (int b : v.blocks)
+                q_.memcpy(bstore_ + (size_t) b * TD, m_store + (size_t) outer_slot[b] * MD + (size_t) off * D,
+                          (size_t) n * D * sizeof(sycl::half));
+            bvisit_pre_moe(v, n, p0_macro + off);
+            if (v.push >= 0)
+                q_.memcpy(m_store + (size_t) outer_slot[v.push] * MD + (size_t) off * D, bstore_ + (size_t) v.push * TD,
+                          (size_t) n * D * sizeof(sycl::half));
+            q_.memcpy(m_xb + (size_t) off * D, bxb_, (size_t) n * D * sizeof(float));
+            q_.memcpy(m_bf + (size_t) off * D, bf_, (size_t) n * D * sizeof(float));
+            q_.memcpy(m_ids + (size_t) off * nu, bids_, (size_t) n * nu * sizeof(int32_t));
+            q_.memcpy(m_wts + (size_t) off * nu, bwts_, (size_t) n * nu * sizeof(float));
+        }
+
+        // Phase 2: Group all M * nu assignments (recording btile_off_ for P2 streaming) and run ONE XMX MoE pass.
+        int32_t * toff = btile_off_;
+        q_.single_task([=]() {
+            int cnt[256], off_e[257];
+            for (int e = 0; e < ne; ++e) cnt[e] = 0;
+            for (int i = 0; i < M * nu; ++i) ++cnt[m_ids[i]];
+            off_e[0] = 0;
+            for (int e = 0; e < ne; ++e) off_e[e + 1] = off_e[e] + cnt[e];
+            for (int e = 0; e < ne; ++e) cnt[e] = 0;
+            for (int i = 0; i < M * nu; ++i) {
+                const int e = m_ids[i];
+                m_pairs[off_e[e] + cnt[e]++] = i;
+            }
+            int nt = 0;
+            for (int e = 0; e < ne; ++e) {
+                toff[e] = nt;
+                for (int s = off_e[e]; s < off_e[e + 1]; s += GT) {
+                    m_tiles[1 + 3 * nt + 0] = e;
+                    m_tiles[1 + 3 * nt + 1] = s;
+                    m_tiles[1 + 3 * nt + 2] = sycl::min(GT, off_e[e + 1] - s);
+                    ++nt;
+                }
+            }
+            toff[ne] = nt;
+            m_tiles[0] = nt;
+        });
+
+        const int max_tiles = M * nu / GT + ne;
+        static const int gx_dbg = getenv("INK_EXP_SKIP") ? atoi(getenv("INK_EXP_SKIP")) : 0;
+        if (bcs_stream) {
+            if ((int) L.gate_up.ne[1] != 2 * nff || nff % (GR / 2)) throw std::runtime_error("macro prefill: gate-up shape mismatch");
+            GxOut og;
+            og.act = m_act;
+            og.nff = nff;
+            og.beta = h.situ_beta;
+            og.lb = h.situ_lb;
+            GxOut od;
+            od.y = m_bo;
+            od.ys = D;
+            od.tdiv = nu;
+            q_.memset(m_bo, 0, (size_t) M * D * sizeof(float));
+            const int nbatches = (ne + stream_per - 1) / stream_per;
+            for (int b = 0; b < nbatches; ++b) {
+                const int slot = b & 1;
+                const int e0 = b * stream_per;
+                const int e1 = std::min(e0 + stream_per, ne);
+                const int max_bt = M * nu / GT + (e1 - e0);
+                q_.ext_oneapi_submit_barrier({ev_slot_ready[slot]});
+                const W wg = slot_gu[slot];
+                const W wd = slot_dn[slot];
+                dispatch_type(wg.ktype, [&](auto tag) {
+                    k_gxmm<decltype(tag)::value, GX_SITU, float, GT>(q_, wref(wg), (int) wg.ne[0], (int) wg.ne[1], m_bf, D, nu, m_pairs, m_tiles,
+                                                                     max_bt, L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, nullptr, og, gx_dbg,
+                                                                     btile_off_, e0, e1);
+                });
+                sycl::event ev_wd_done;
+                dispatch_type(wd.ktype, [&](auto tag) {
+                    ev_wd_done = k_gxmm<decltype(tag)::value, GX_ADD, sycl::half, GT>(q_, wref(wd), (int) wd.ne[0], D, m_act, nff, 1, m_pairs, m_tiles,
+                                                                                      max_bt, L.down_s.ok() ? L.down_s.f32() : nullptr, m_wts, od, gx_dbg,
+                                                                                      btile_off_, e0, e1);
+                });
+                ev_slot_free_[slot] = ev_wd_done;
+                has_slot_free_[slot] = true;
+                const int next_b = b + 2;
+                if (next_b < nbatches) {
+                    const int ne0 = next_b * stream_per;
+                    const int ncnt = std::min(stream_per, ne - ne0);
+                    ev_slot_ready[slot] = bcs_->copy_expert_slice_async(
+                        L.gate_up, L.down, ne0, ncnt, stage_pool_ + (size_t) slot * slot_bytes,
+                        &ev_slot_free_[slot], nullptr, slot_gu[slot], slot_dn[slot]);
+                }
+            }
+        } else {
+            W wg{};
+            if (bcs_gu) {
+                q_.ext_oneapi_submit_barrier({ev_gu_ready});
+                wg = wg_staged;
+            } else {
+                wg = stage_cap(L.gate_up, v.ip, stage_avail);
+            }
+            if ((int) wg.ne[1] != 2 * nff || nff % (GR / 2)) throw std::runtime_error("macro prefill: gate-up shape mismatch");
+            GxOut og;
+            og.act = m_act;
+            og.nff = nff;
+            og.beta = h.situ_beta;
+            og.lb = h.situ_lb;
+            sycl::event ev_gu_done;
+            dispatch_type(wg.ktype, [&](auto tag) {
+                ev_gu_done = k_gxmm<decltype(tag)::value, GX_SITU, float, GT>(q_, wref(wg), (int) wg.ne[0], (int) wg.ne[1], m_bf, D, nu, m_pairs, m_tiles,
+                                                                              max_tiles, L.gate_up_s.ok() ? L.gate_up_s.f32() : nullptr, nullptr, og, gx_dbg);
+            });
+            W wd{};
+            if (bcs_dn) {
+                ev_wg_free_ = ev_gu_done;
+                has_wg_free_ = true;
+                prev_gu_end_ = gu_bytes;
+                q_.ext_oneapi_submit_barrier({ev_dn_ready});
+                wd = wd_staged;
+            } else {
+                wd = stage_cap(L.down, v.ip, stage_avail);
+            }
+            GxOut od;
+            od.y = m_bo;
+            od.ys = D;
+            od.tdiv = nu;
+            q_.memset(m_bo, 0, (size_t) M * D * sizeof(float));
+            sycl::event ev_wd_done;
+            dispatch_type(wd.ktype, [&](auto tag) {
+                ev_wd_done = k_gxmm<decltype(tag)::value, GX_ADD, sycl::half, GT>(q_, wref(wd), (int) wd.ne[0], D, m_act, nff, 1, m_pairs, m_tiles, max_tiles,
+                                                                                  L.down_s.ok() ? L.down_s.f32() : nullptr, m_wts, od, gx_dbg);
+            });
+            if (bcs_dn) {
+                ev_wd_free_ = ev_wd_done;
+                has_wd_free_ = true;
+                prev_wd_off_ = off_dn;
+            } else if (bcs_gu || (offloaded && wd.p == stage_pool_)) {
+                ev_wg_free_ = ev_wd_done;
+                has_wg_free_ = true;
+                has_wd_free_ = false;
+                prev_gu_end_ = stage_avail;
+                prev_wd_off_ = stage_avail;
+            }
+        }
+
+        // Phase 3: Post-MoE convolution + residual across all M tokens.
+        k_bconv_res(q_, m_bo, L.ffn_post_conv.f32(), hist_[v.slot] + (size_t) (2 * kvw + D) * 3, m_xb, m_xa, false, M);
+        bhist("b_conv", m_bo, D, v.slot, 2 * kvw + D, D, M);
+    };
+
+    for (size_t c0 = 0; c0 < tokens.size(); c0 += max_m) {
+        const int M = (int) std::min<size_t>(max_m, tokens.size() - c0);
+        const int p0_macro = pos0 + (int) c0;
+        const size_t MD = (size_t) M * D;
+
+        // A. Embed all M tokens into m_xa.
+        for (int off = 0; off < M; off += TB_) {
+            const int n = std::min(TB_, M - off);
+            q_.memcpy(btok_, tokens.data() + c0 + off, (size_t) n * sizeof(int32_t));
+            embed(n);
+            q_.memcpy(m_xa + (size_t) off * D, bxa_, (size_t) n * D * sizeof(float));
+        }
+
+        // B. Prelude (offloaded outer layers 0..loop_start-1), macro-batched over M tokens.
+        for (int i = 0; i < prelude_end; ++i) macro_outer_visit(vs[i], M, p0_macro);
+
+        // C. GPU-resident looped core (loop_start..loop_end-1 x n_pass) in chronological TB_ micro-chunks.
+        for (int off = 0; off < M; off += TB_) {
+            const int n = std::min(TB_, M - off);
+            q_.memcpy(bxa_, m_xa + (size_t) off * D, (size_t) n * D * sizeof(float));
+            q_.memcpy(bprelude_, bxa_, (size_t) n * D * sizeof(float));
+            for (int id : prelude_pushed)
+                q_.memcpy(bstore_ + (size_t) id * TD, m_store + (size_t) outer_slot[id] * MD + (size_t) off * D,
+                          (size_t) n * D * sizeof(sycl::half));
+            for (int i = prelude_end; i < coda_start; ++i) bvisit(vs[i], n, p0_macro + off);
+            q_.memcpy(m_xa + (size_t) off * D, bxa_, (size_t) n * D * sizeof(float));
+            for (int id : core_to_coda)
+                q_.memcpy(m_store + (size_t) outer_slot[id] * MD + (size_t) off * D, bstore_ + (size_t) id * TD,
+                          (size_t) n * D * sizeof(sycl::half));
+        }
+
+        // D. Coda (offloaded outer layers loop_end..n_layer-1), macro-batched over M tokens.
+        for (int i = coda_start; i < (int) vs.size(); ++i) macro_outer_visit(vs[i], M, p0_macro);
+
+        // E. Final logits for the last token of the prompt.
+        if (c0 + M == tokens.size()) {
+            const size_t last = (size_t) (M - 1) * D;
+            BMix a;
+            for (size_t s = 0; s < m_.schedule.out_blocks.size(); ++s)
+                a.st[s] = m_store + (size_t) outer_slot[m_.schedule.out_blocks[s]] * MD + last;
+            a.ns = (int) m_.schedule.out_blocks.size();
+            a.cur = m_xa + last;
+            a.qw = m_.output_res_query.f32();
+            a.nq = 1;
+            a.eps = h.eps;
+            a.out[0] = f_;
+            a.normw[0] = m_.output_norm.f32();
+            k_bmix(q_, a, 1);
+            const W & o = m_.output;
+            BJob j = bjob(o, f_, D, logits_dev_, 0);
+            run_bmm("b_head", {j}, 1);
+        }
+    }
+    return true;
+}
+
 const std::vector<float> & FastEngine::prefill(const std::vector<int> & tokens, int pos0) {
     if (tokens.empty()) throw std::runtime_error("prefill: no tokens");
     if (pos0 + (int) tokens.size() > n_ctx_) throw std::runtime_error("prefill: context is full");
     vmm_kv_.ensure_committed(pos0 + (int) tokens.size());
     const Hparams & h = hp_;
+    if (!prefill_macro(tokens, pos0))
     for (size_t c0 = 0; c0 < tokens.size(); c0 += TB_) {
         const int n = (int) std::min<size_t>(TB_, tokens.size() - c0);
         const int p0 = pos0 + (int) c0;
