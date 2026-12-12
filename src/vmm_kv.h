@@ -170,10 +170,7 @@ private:
         const size_t n16 = bytes / 16;
         const size_t wg = 256;
         const size_t grid = ((n16 + wg - 1) / wg) * wg;
-        namespace syclex = sycl::ext::oneapi::experimental;
-        namespace intelex = sycl::ext::intel::experimental;
-        syclex::properties props{intelex::grf_size<128>, syclex::sub_group_size<16>};
-        q.parallel_for(sycl::nd_range<1>(grid, wg), props, [=](sycl::nd_item<1> it) {
+        q.parallel_for(sycl::nd_range<1>(grid, wg), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const size_t idx = it.get_global_linear_id();
             if (idx < n16) sycl::vec<uint8_t, 16>(0).store(idx, ptr);
         });

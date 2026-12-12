@@ -16,8 +16,10 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)  # inkcore also goes into libinkling.so
 # INK_AOT=OFF builds portable SPIR-V that is JIT-compiled on first use (slow first start).
 option(INK_AOT "Compile kernels ahead of time" ON)
 set(INK_AOT_TARGETS "bmg_g21" CACHE STRING "Battlemage chips to compile for (bmg_g21, bmg_g31, comma separated)")
+option(INK_PRECISE_FP32 "Disable fast-math and enforce IEEE-754 FP32 rounding on host and device (opt-in)" OFF)
 
 set(INK_SYCL_FLAGS -fsycl)
+set(INK_SYCL_LINK_FLAGS)
 if(INK_AOT)
   string(REPLACE "," ";" _ink_targets "${INK_AOT_TARGETS}")
   list(TRANSFORM _ink_targets PREPEND "intel_gpu_")
@@ -32,12 +34,18 @@ add_library(inkcore STATIC
 )
 target_include_directories(inkcore PUBLIC src third_party)
 target_compile_options(inkcore PUBLIC ${INK_SYCL_FLAGS} -Wall -Wextra)
+if(INK_PRECISE_FP32)
+  target_compile_options(inkcore PUBLIC -fp-model=precise)
+  if(INK_AOT)
+    list(APPEND INK_SYCL_LINK_FLAGS -Xsycl-target-backend "-options -cl-fp32-correctly-rounded-divide-sqrt")
+  endif()
+endif()
 if(INK_AOT AND INK_AOT_TARGETS STREQUAL "lnl_m")
   # 8-core Lunar Lake: lower register pressure in k_gate_up_r (INK_GUR=2) and 32 KB SLM tiles
   # in prefill GEMMs (INK_GR=64, INK_XT=64 -> 4 work-groups/Xe-core)
   target_compile_definitions(inkcore PRIVATE INK_GUR=2 INK_GR=64 INK_XT=64)
 endif()
-target_link_options(inkcore PUBLIC ${INK_SYCL_FLAGS})
+target_link_options(inkcore PUBLIC ${INK_SYCL_FLAGS} ${INK_SYCL_LINK_FLAGS})
 
 add_executable(ink-probe tools/probe.cpp)
 target_link_libraries(ink-probe PRIVATE inkcore)
