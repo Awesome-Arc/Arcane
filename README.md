@@ -32,7 +32,7 @@ offloading, and a server that logs live prefill/decode rates per request plus ll
 - [Requirements](#requirements)
 - [How it works](#how-it-works)
 - [Development](#development)
-- [Contributors](#contributors)
+- [Acknowledgements](#acknowledgements)
 
 ## Quick start
 
@@ -444,12 +444,22 @@ tests/format_test.sh build $M ~/arcangel-format-test   # Q8_0 / Q5_K expert form
 `ref-dump` must stay CPU-only (`devices={nullptr}`, `op_offload=false`), so it never loads a second copy of
 the model onto the GPU. Server tests: `PYTHONPATH=server python -m pytest tests/test_spec_server.py`.
 
-## Contributors
+## Acknowledgements
 
-- [@itstxl](https://github.com/itstxl): the engine, installer and recipes
-- [@vvoland](https://github.com/vvoland): Docker and Compose packaging, the template sandbox and checksums, richer model info
-- [@alpha2beta](https://github.com/alpha2beta): Lunar Lake support, NVFP4 and Q5_K kernel speed-ups, GPU argmax and the incremental output parser, speculative decoding (batched verification, copy drafting, DSpark)
-- [@marcellbaan](https://github.com/marcellbaan): the first Docker image and the Arc Pro B60 measurements
+Arcane was built on top of, and learned from, these inference engine projects:
+
+- **[ArcAngel](https://github.com/itstxl/arcangel)** — the direct base: Arcane started from ArcAngel's
+  Inkling 2 Mini engine, installer and per-card recipes (`git log` begins at "Import clean arcangel base").
+- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** — the correctness bar and reference: every change is
+  gated against llama.cpp's CPU output, and its Inkling 2, DFlash and DSpark model sources
+  (`src/models/inkling2*.cpp`, `dflash.cpp`, `dspark.cpp`) are the ground truth for the drafter cores.
+- **[SGLang](https://github.com/sgl-project/sglang)** — the DFlash2 drafter (`DFlash2DraftModel`) that
+  `src/dflash2.cpp` reimplements natively for SYCL.
+
+The models and draft models served are separate projects:
+[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (Apache-2.0),
+the GGUF quants from [unsloth/Inkling-2-Mini-GGUF](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) and
+the DFlash2 draft model from [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2).
 
 ## License
 
