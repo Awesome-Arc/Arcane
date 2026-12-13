@@ -1492,9 +1492,13 @@ Qwen4Engine::Qwen4Engine(sycl::queue & q, const GgufFile & file, int n_ctx, int 
     d_attn_part_l_ = dev_alloc<float>((size_t) hp_.n_head * 16);
     d_attn_part_o_ = dev_alloc<float>((size_t) hp_.n_head * 16 * hp_.head_dim);
 
-    const int max_pairs = TB_ * hp_.n_used;
-    const int max_tiles = max_pairs + hp_.n_expert;
-    d_router_ = dev_alloc<float>((size_t) TB_ * hp_.n_expert);
+    if (const char * e = std::getenv("ARCANE_QWEN4_MACRO")) MB_ = std::atoi(e);
+    if (MB_ > 0 && MB_ < TB_) MB_ = TB_;
+    const int moe_max_tok = std::max(TB_, MB_);
+
+    const int max_pairs = moe_max_tok * hp_.n_used;
+    const int max_tiles = max_pairs / QGT + hp_.n_expert + 4;
+    d_router_ = dev_alloc<float>((size_t) moe_max_tok * hp_.n_expert);
     d_exp_ids_ = dev_alloc<int32_t>((size_t) max_pairs);
     d_exp_wts_ = dev_alloc<float>((size_t) max_pairs);
     d_pairs_ = dev_alloc<int32_t>((size_t) max_pairs);
@@ -1506,6 +1510,13 @@ Qwen4Engine::Qwen4Engine(sycl::queue & q, const GgufFile & file, int n_ctx, int 
     d_shexp_g_ = dev_alloc<float>((size_t) TB_ * hp_.n_ff_shexp);
     d_shexp_u_ = dev_alloc<float>((size_t) TB_ * hp_.n_ff_shexp);
     d_shexp_out_ = dev_alloc<float>((size_t) TB_ * D);
+
+    if (MB_ > TB_) {
+        d_res_hc_macro_ = dev_alloc<float>((size_t) MB_ * hc_dim);
+        d_cur_macro_ = dev_alloc<float>((size_t) MB_ * D);
+        d_inj_macro_ = dev_alloc<float>((size_t) MB_ * hp_.hc_mult);
+        d_block_out_macro_ = dev_alloc<float>((size_t) MB_ * D);
+    }
 
     // Staging buffer sized for `stage_slice_e_` experts of the largest offloaded layer's (gate_up + down)
     size_t max_exp_pair = 0;
@@ -1571,19 +1582,22 @@ void Qwen4Engine::run_matvec_or_gemm(const W & w, const float * x, size_t xs, fl
 }
 
 void Qwen4Engine::run_hc_pre(const float * res_hc, const W & w_norm, const W & w_down_inj, const W & w_down,
-                             const W & w_inj, const W & w_up, int ntok, bool has_inject) {
+                             const W & w_inj, const W & w_up, int ntok, bool has_inject,
+                             float * out_cur, float * out_inj) {
     const int D = hp_.n_embd, hc = hp_.hc_mult, hc_dim = hp_.hc_dim(), lr = hp_.hc_low_rank;
+    float * cur_dst = out_cur ? out_cur : d_cur_;
+    float * inj_dst = out_inj ? out_inj : d_hc_inj_;
     k_q4_hc_norm(q_, res_hc, (const float *) w_norm.p, d_hc_xn_, ntok, hc, D, hp_.eps);
     if (has_inject && w_down_inj.ok()) {
         run_matvec_or_gemm(w_down_inj, d_hc_xn_, hc_dim, d_hc_lo_inj_, lr + hc, ntok);
-        k_q4_hc_silu_split(q_, d_hc_lo_inj_, d_hc_lo_, d_hc_inj_, ntok, lr, hc, true, true);
+        k_q4_hc_silu_split(q_, d_hc_lo_inj_, d_hc_lo_, inj_dst, ntok, lr, hc, true, true);
     } else {
         run_matvec_or_gemm(w_down, d_hc_xn_, hc_dim, d_hc_lo_, lr, ntok);
-        if (has_inject && w_inj.ok()) run_matvec_or_gemm(w_inj, d_hc_xn_, hc_dim, d_hc_inj_, hc, ntok);
-        k_q4_hc_silu_split(q_, nullptr, d_hc_lo_, d_hc_inj_, ntok, lr, hc, false, has_inject);
+        if (has_inject && w_inj.ok()) run_matvec_or_gemm(w_inj, d_hc_xn_, hc_dim, inj_dst, hc, ntok);
+        k_q4_hc_silu_split(q_, nullptr, d_hc_lo_, inj_dst, ntok, lr, hc, false, has_inject);
     }
     run_matvec_or_gemm(w_up, d_hc_lo_, lr, d_hc_gate_, hc_dim, ntok);
-    k_q4_hc_mix(q_, d_hc_xn_, d_hc_gate_, d_cur_, ntok, hc, D);
+    k_q4_hc_mix(q_, d_hc_xn_, d_hc_gate_, cur_dst, ntok, hc, D);
 }
 
 void Qwen4Engine::gather_ple_host(const int * tokens, int ntok, int pos0) {
@@ -1645,17 +1659,18 @@ void Qwen4Engine::gather_ple_host(const int * tokens, int ntok, int pos0) {
     q_.memcpy(d_ple_emb_, ple_host_.data(), (size_t) ntok * n_heads * hdim * sizeof(float));
 }
 
-void Qwen4Engine::run_ple(int il, int ntok) {
+void Qwen4Engine::run_ple(int il, int ntok, float * res_hc) {
     const auto & L = model_->layers[il];
     const int emb_dim = hp_.ple_n_heads * hp_.ple_head_dim;
+    float * target = res_hc ? res_hc : d_res_hc_;
     run_matvec_or_gemm(L.ple_key, d_ple_emb_, emb_dim, d_ple_key_, hp_.hc_dim(), ntok);
     run_matvec_or_gemm(L.ple_value, d_ple_emb_, emb_dim, d_ple_val_, hp_.n_embd, ntok);
-    k_q4_ple_gate_norm(q_, d_ple_key_, d_res_hc_, d_ple_val_,
+    k_q4_ple_gate_norm(q_, d_ple_key_, target, d_ple_val_,
                        (const float *) L.ple_norm_key.p, (const float *) L.ple_norm_query.p,
                        (const float *) L.ple_norm_conv.p, d_ple_gated_, d_ple_normed_,
                        ntok, hp_.hc_mult, hp_.n_embd, hp_.eps);
     k_q4_ple_conv_add(q_, d_ple_normed_, d_ple_gated_, (const float *) L.ple_conv1d.p,
-                      ple_hist_, d_res_hc_, ntok, hp_.hc_dim(), hp_.ple_conv_kernel, hp_.ple_ngram_size);
+                      ple_hist_, target, ntok, hp_.hc_dim(), hp_.ple_conv_kernel, hp_.ple_ngram_size);
 }
 
 void Qwen4Engine::run_gdn(int il, int ntok) {
@@ -1738,56 +1753,52 @@ void Qwen4Engine::run_qsa(int il, int ntok, int pos0) {
     run_matvec_or_gemm(L.wo, d_gdn_out_, hp_.n_head * hd, d_block_out_, D, ntok);
 }
 
-void Qwen4Engine::run_moe(int il, int ntok) {
+void Qwen4Engine::run_moe(int il, int ntok, const float * cur_in, float * out_buf) {
     const auto & L = model_->layers[il];
     const int D = hp_.n_embd;
     const int n_exp = hp_.n_expert;
     const int n_used = hp_.n_used;
     const int nff = hp_.n_ff_exp;
+    const float * x_cur = cur_in ? cur_in : d_cur_;
+    float * y_out = out_buf ? out_buf : d_block_out_;
 
     // 1. Router: softmax BEFORE top-k, normalize top-8 weights
-    run_matvec_or_gemm(L.gate_inp, d_cur_, D, d_router_, n_exp, ntok);
+    run_matvec_or_gemm(L.gate_inp, x_cur, D, d_router_, n_exp, ntok);
     k_q4_route(q_, d_router_, d_exp_ids_, d_exp_wts_, ntok, n_exp, n_used);
 
-    // 2. Shared expert (always GPU-resident)
-    run_matvec_or_gemm(L.gate_shexp, d_cur_, D, d_shexp_g_, hp_.n_ff_shexp, ntok);
-    run_matvec_or_gemm(L.up_shexp, d_cur_, D, d_shexp_u_, hp_.n_ff_shexp, ntok);
-    k_q4_swiglu_inplace(q_, d_shexp_g_, d_shexp_u_, (size_t) ntok * hp_.n_ff_shexp);
-    run_matvec_or_gemm(L.down_shexp, d_shexp_g_, hp_.n_ff_shexp, d_shexp_out_, D, ntok);
-
-    // 3. Routed MoE
+    // 2. Routed MoE
     if (ntok == 1) {
         if (!model_->offloaded[il]) {
             dispatch_q4_mm(L.gate_up.ktype, [&](auto tag) {
-                k_q4_moe_gate_up_swiglu<tag.value>(q_, wref(L.gate_up), D, nff, d_cur_, d_exp_ids_, n_used, d_moe_act_f_);
+                k_q4_moe_gate_up_swiglu<tag.value>(q_, wref(L.gate_up), D, nff, x_cur, d_exp_ids_, n_used, d_moe_act_f_);
             });
             dispatch_q4_mm(L.down.ktype, [&](auto tag) {
-                k_q4_moe_down_sum<tag.value>(q_, wref(L.down), nff, D, d_moe_act_f_, d_exp_ids_, d_exp_wts_, n_used, d_block_out_);
+                k_q4_moe_down_sum<tag.value>(q_, wref(L.down), nff, D, d_moe_act_f_, d_exp_ids_, d_exp_wts_, n_used, y_out);
             });
         } else {
-            q_.memcpy(h_moe_x_.data(), d_cur_, (size_t) D * sizeof(float));
+            q_.memcpy(h_moe_x_.data(), x_cur, (size_t) D * sizeof(float));
             q_.memcpy(h_moe_ids_.data(), d_exp_ids_, (size_t) n_used * sizeof(int32_t));
             q_.memcpy(h_moe_wts_.data(), d_exp_wts_, (size_t) n_used * sizeof(float));
             q_.wait();
             cpu_experts_.run_swiglu(L.gate_up, L.down, h_moe_x_.data(), h_moe_ids_.data(), h_moe_wts_.data(),
                                     n_used, nff, D, h_moe_y_.data());
-            q_.memcpy(d_block_out_, h_moe_y_.data(), (size_t) D * sizeof(float));
+            q_.memcpy(y_out, h_moe_y_.data(), (size_t) D * sizeof(float));
         }
     } else {
         const int n_pairs = ntok * n_used;
         k_q4_moe_bucket(q_, d_exp_ids_, n_pairs, n_exp, d_exp_cnt_, d_pairs_, d_tiles_, d_tile_off_);
-        q_.fill(d_block_out_, 0.0f, (size_t) ntok * D);
-        const int max_tiles = n_pairs + n_exp;
+        q_.fill(y_out, 0.0f, (size_t) ntok * D);
+        const int max_tiles = n_pairs / QGT + n_exp + 4;
         if (!model_->offloaded[il]) {
             dispatch_q4_mm(L.gate_up.ktype, [&](auto tag) {
-                k_q4_gxmm<tag.value, QGX_SWIGLU, float>(q_, wref(L.gate_up), D, 2 * nff, d_cur_, D, n_used,
+                k_q4_gxmm<tag.value, QGX_SWIGLU, float>(q_, wref(L.gate_up), D, 2 * nff, x_cur, D, n_used,
                                                         d_pairs_, d_tiles_, max_tiles, nullptr,
                                                         nullptr, 0, d_moe_act_h_, nff, n_used, nullptr, 0, n_exp);
             });
             dispatch_q4_mm(L.down.ktype, [&](auto tag) {
                 k_q4_gxmm<tag.value, QGX_ADD, sycl::half>(q_, wref(L.down), nff, D, d_moe_act_h_, nff, 1,
                                                           d_pairs_, d_tiles_, max_tiles, d_exp_wts_,
-                                                          d_block_out_, D, nullptr, nff, n_used, nullptr, 0, n_exp);
+                                                          y_out, D, nullptr, nff, n_used, nullptr, 0, n_exp);
             });
         } else {
             // Stage offloaded experts in slices of `stage_slice_e_` experts to keep VRAM footprint tiny (< 100 MiB).
@@ -1823,23 +1834,34 @@ void Qwen4Engine::run_moe(int il, int ntok) {
                 size_t off = 0;
                 const WRef w_gu = stage_slice(L.gate_up, e0, cnt, off);
                 const WRef w_dn = stage_slice(L.down, e0, cnt, off);
-                const int slice_max_tiles = std::min(max_tiles, n_pairs + cnt);
+                const int slice_max_tiles = std::min(max_tiles, n_pairs / QGT + cnt + 2);
                 dispatch_q4_mm(L.gate_up.ktype, [&](auto tag) {
-                    k_q4_gxmm<tag.value, QGX_SWIGLU, float>(q_, w_gu, D, 2 * nff, d_cur_, D, n_used,
+                    k_q4_gxmm<tag.value, QGX_SWIGLU, float>(q_, w_gu, D, 2 * nff, x_cur, D, n_used,
                                                             d_pairs_, d_tiles_, slice_max_tiles, nullptr,
                                                             nullptr, 0, d_moe_act_h_, nff, n_used, d_tile_off_, e0, e1);
                 });
                 dispatch_q4_mm(L.down.ktype, [&](auto tag) {
                     k_q4_gxmm<tag.value, QGX_ADD, sycl::half>(q_, w_dn, nff, D, d_moe_act_h_, nff, 1,
                                                               d_pairs_, d_tiles_, slice_max_tiles, d_exp_wts_,
-                                                              d_block_out_, D, nullptr, nff, n_used, d_tile_off_, e0, e1);
+                                                              y_out, D, nullptr, nff, n_used, d_tile_off_, e0, e1);
                 });
+                // Drain per slice so Level Zero frees its internal pageable H2D staging buffer immediately (caps host RAM <= 75 MiB).
+                q_.wait();
             }
         }
     }
 
-    // 4. Add sigmoid-gated shared expert output
-    k_q4_shexp_gate_add(q_, d_cur_, (const float *) L.gate_inp_shexp.p, d_shexp_out_, d_block_out_, ntok, D);
+    // 3. Shared expert in TB_ sub-chunks (reuses TB_-sized scratch cleanly even when ntok == MB_)
+    for (int off = 0; off < ntok; off += TB_) {
+        const int n = std::min(TB_, ntok - off);
+        const float * xo = x_cur + (size_t) off * D;
+        float * yo = y_out + (size_t) off * D;
+        run_matvec_or_gemm(L.gate_shexp, xo, D, d_shexp_g_, hp_.n_ff_shexp, n);
+        run_matvec_or_gemm(L.up_shexp, xo, D, d_shexp_u_, hp_.n_ff_shexp, n);
+        k_q4_swiglu_inplace(q_, d_shexp_g_, d_shexp_u_, (size_t) n * hp_.n_ff_shexp);
+        run_matvec_or_gemm(L.down_shexp, d_shexp_g_, hp_.n_ff_shexp, d_shexp_out_, D, n);
+        k_q4_shexp_gate_add(q_, xo, (const float *) L.gate_inp_shexp.p, d_shexp_out_, yo, n, D);
+    }
 }
 
 void Qwen4Engine::run_forward(const int * tokens, int ntok, int pos0, bool compute_logits) {
@@ -1880,6 +1902,68 @@ void Qwen4Engine::run_forward(const int * tokens, int ntok, int pos0, bool compu
     }
 }
 
+void Qwen4Engine::run_forward_macro(const int * tokens, int ntok, int pos0, bool compute_logits) {
+    if (pos0 + ntok > n_ctx_)
+        throw std::runtime_error("qwen4: context length exceeded (" + std::to_string(pos0 + ntok) + " > " + std::to_string(n_ctx_) + ")");
+    if (pos0 == 0) reset_state();
+    kv_vmm_.ensure_committed(pos0 + ntok);
+
+    const int D = hp_.n_embd;
+    const int hc = hp_.hc_mult;
+    const int hc_dim = hp_.hc_dim();
+
+    // 1. Embed all M tokens into d_res_hc_macro_ in TB_ sub-chunks
+    for (int off = 0; off < ntok; off += TB_) {
+        const int n = std::min(TB_, ntok - off);
+        q_.memcpy(d_toks_, tokens + off, (size_t) n * sizeof(int32_t));
+        dispatch_q4_embed(model_->tok_embd.type, [&](auto tag) {
+            k_q4_embed<tag.value>(q_, wref(model_->tok_embd), d_toks_, d_res_hc_macro_ + (size_t) off * hc_dim, n, D, hc);
+        });
+    }
+
+    // 2. Layer-major loop across all 40 trunk layers: amortizes offloaded MoE PCIe transfers across all M tokens!
+    for (int il = 0; il < hp_.n_layer; ++il) {
+        const auto & L = model_->layers[il];
+
+        if (il == hp_.ple_layer) {
+            for (int off = 0; off < ntok; off += TB_) {
+                const int n = std::min(TB_, ntok - off);
+                gather_ple_host(tokens + off, n, pos0 + off);
+                run_ple(il, n, d_res_hc_macro_ + (size_t) off * hc_dim);
+            }
+        }
+
+        // Token mixer (GDN or QSA) in TB_ sub-chunks so GDN/QSA scratch stays TB_-sized and state updates stay strictly sequential
+        for (int off = 0; off < ntok; off += TB_) {
+            const int n = std::min(TB_, ntok - off);
+            float * rh = d_res_hc_macro_ + (size_t) off * hc_dim;
+            run_hc_pre(rh, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_down, L.hc_attn_inject, L.hc_attn_up, n, true);
+            if (hp_.is_recr[il]) run_gdn(il, n);
+            else run_qsa(il, n, pos0 + off);
+            k_q4_hc_combine(q_, rh, d_block_out_, d_hc_inj_, n, hc, D);
+        }
+
+        // FFN HC pre-mix in TB_ sub-chunks -> fills d_cur_macro_ [ntok, D] and d_inj_macro_ [ntok, hc]
+        for (int off = 0; off < ntok; off += TB_) {
+            const int n = std::min(TB_, ntok - off);
+            run_hc_pre(d_res_hc_macro_ + (size_t) off * hc_dim,
+                       L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_down, L.hc_ffn_inject, L.hc_ffn_up, n, true,
+                       d_cur_macro_ + (size_t) off * D, d_inj_macro_ + (size_t) off * hc);
+        }
+
+        // MoE + Shared Expert across ALL ntok tokens at once!
+        run_moe(il, ntok, d_cur_macro_, d_block_out_macro_);
+        k_q4_hc_combine(q_, d_res_hc_macro_, d_block_out_macro_, d_inj_macro_, ntok, hc, D);
+    }
+
+    // 3. Final hc_head mix + lm_head on the last token only
+    if (compute_logits) {
+        const float * last_hc = d_res_hc_macro_ + (size_t) (ntok - 1) * hc_dim;
+        run_hc_pre(last_hc, model_->hc_head_norm, W{}, model_->hc_head_down, W{}, model_->hc_head_up, 1, false);
+        run_matvec_or_gemm(model_->output, d_cur_, D, d_logits_, hp_.n_vocab, 1);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------
 // EngineBase API
 
@@ -1888,10 +1972,18 @@ const std::vector<float> & Qwen4Engine::prefill(const std::vector<int> & tokens,
     const int total = (int) tokens.size();
     int done = 0;
     while (done < total) {
-        const int n = std::min(TB_, total - done);
-        const bool last = (done + n == total);
-        run_forward(tokens.data() + done, n, pos0 + done, last);
-        done += n;
+        const int rem = total - done;
+        if (d_res_hc_macro_ && rem >= 2 * TB_) {
+            const int n = std::min(MB_, rem);
+            const bool last = (done + n == total);
+            run_forward_macro(tokens.data() + done, n, pos0 + done, last);
+            done += n;
+        } else {
+            const int n = std::min(TB_, rem);
+            const bool last = (done + n == total);
+            run_forward(tokens.data() + done, n, pos0 + done, last);
+            done += n;
+        }
     }
     q_.memcpy(logits_.data(), d_logits_, (size_t) hp_.n_vocab * sizeof(float)).wait();
     return logits_;

@@ -70,19 +70,22 @@ private:
     void reset_state();
     void gather_ple_host(const int * tokens, int ntok, int pos0);
     void run_forward(const int * tokens, int ntok, int pos0, bool compute_logits);
+    void run_forward_macro(const int * tokens, int ntok, int pos0, bool compute_logits);
     void run_matvec_or_gemm(const W & w, const float * x, size_t xs, float * y, size_t ys, int ntok);
     void run_hc_pre(const float * res_hc, const W & w_norm, const W & w_down_inj, const W & w_down,
-                    const W & w_inj, const W & w_up, int ntok, bool has_inject);
-    void run_ple(int il, int ntok);
+                    const W & w_inj, const W & w_up, int ntok, bool has_inject,
+                    float * out_cur = nullptr, float * out_inj = nullptr);
+    void run_ple(int il, int ntok, float * res_hc = nullptr);
     void run_gdn(int il, int ntok);
     void run_qsa(int il, int ntok, int pos0);
-    void run_moe(int il, int ntok);
+    void run_moe(int il, int ntok, const float * cur_in = nullptr, float * out_buf = nullptr);
 
     sycl::queue & q_;
     std::unique_ptr<Qwen4Model> model_;
     Qwen4Hparams hp_;
     int n_ctx_ = 0;
     int TB_ = 256;
+    int MB_ = 2048;  // macro-prefill batch size (amortizes offloaded MoE PCIe transfers by 8x)
     bool kv4_ = false;
     bool kv16_ = false;
     int n_pool_max_ = 0;
@@ -110,9 +113,13 @@ private:
     float * ple_hist_ = nullptr;
     int ple_hist_len_ = 0;
 
-    // Scratch device buffers sized for TB_ tokens
+    // Scratch device buffers sized for TB_ tokens (and macro buffers sized for MB_ tokens)
     int32_t * d_toks_ = nullptr;
     float * d_res_hc_ = nullptr;      // [TB, hc_dim]
+    float * d_res_hc_macro_ = nullptr;   // [MB, hc_dim]
+    float * d_cur_macro_ = nullptr;      // [MB, D]
+    float * d_inj_macro_ = nullptr;      // [MB, hc_mult]
+    float * d_block_out_macro_ = nullptr; // [MB, D]
     float * d_hc_xn_ = nullptr;       // [TB, hc_dim]
     float * d_hc_lo_inj_ = nullptr;   // [TB, hc_low_rank + hc_mult]
     float * d_hc_lo_ = nullptr;       // [TB, hc_low_rank]

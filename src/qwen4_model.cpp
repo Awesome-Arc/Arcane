@@ -511,7 +511,7 @@ Qwen4Model::Qwen4Model(sycl::queue & q, const GgufFile & f, int n_ctx, int kv_bi
                                (size_t) hp.idx_head_dim * sizeof(sycl::half);
     const size_t gdn_reserve = (size_t) hp.n_recr * ((size_t) hp.ssm_dt_rank * hp.ssm_state_size * hp.ssm_state_size +
                                (size_t) (hp.ssm_conv_kernel - 1) * hp.gdn_conv_dim()) * sizeof(float);
-    const size_t stage_and_scratch = (640ULL << 20);  // 160 MiB stage + 160 MiB scratch + 320 MiB driver headroom
+    const size_t stage_and_scratch = (640ULL << 20);  // 96 MiB stage + 260 MiB macro/scratch + 284 MiB driver headroom
     const size_t total_reserve = kv_reserve + idx_reserve + gdn_reserve + stage_and_scratch;
     size_t moe_vram_budget = free_now > total_reserve ? (free_now - total_reserve) : 0;
 
