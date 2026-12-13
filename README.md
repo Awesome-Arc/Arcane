@@ -1,47 +1,33 @@
 # Arcane
 
-**Intel Arc (SYCL) inference engine.** Arcane is an amalgamation of the Awesome-Arc projects: an
-inference engine written for local models and one GPU family, Intel Xe2 — the Arc B570 and B580,
-the Arc Pro B50, B60 and B70, and the Arc 140V integrated in Lunar Lake laptops. It serves an
-OpenAI-compatible API, so [opencode](https://opencode.ai) and other coding agents can use it directly.
+**Intel Arc (SYCL) inference engine.** Arcane is an amalgamation of the Awesome-Arc projects: an inference engine
+written for local models and one GPU family, Intel Xe2 — the Arc B570 and B580, the Arc Pro B50, B60 and B70, and
+the Arc 140V integrated in Lunar Lake laptops. It serves an OpenAI-compatible API, so [opencode](https://opencode.ai)
+and other coding agents can use it directly.
 
 Two model families are supported:
 
-- **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** — the engine it was
-  originally written for. 100+ tok/s on coding tasks on an Arc B580, still 52 tok/s at 90k tokens of
-  context, and prompts read at 700-980 tok/s. That is about three times llama.cpp's generation speed
-  on the same card, four times at 30k, and four times its prompt speed.
-- **Qwen4-35B-A3B** (UD-Q4_K_XL GGUF) — MoE support with GPU-resident experts, integrated
-  dense/expert kernels and GPU sampling, ~36 tok/s decode on a B580-class card.
+- **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** — the model it was originally written
+  for. On an Arc B580: 100+ tok/s on coding tasks and ~140 when rewriting files, still 52 tok/s with 90k tokens of
+  context, and prompts read at 700-980 tok/s. That is about three times llama.cpp's generation speed on the same
+  card, four times at 30k, and four times its prompt speed.
+- **Qwen4-35B-A3B** (UD-Q4_K_XL GGUF) — MoE support with GPU-resident experts, integrated dense/expert kernels and
+  GPU sampling, ~36 tok/s decode on a B580-class card at 128k context.
 
-Shared features:
+Also shared: speculative decoding with three drafters (copy drafting, DSpark, DFlash2), 4/8-bit K/V caches, expert
+offloading, and a server that logs live prefill/decode rates per request plus llama.cpp-style timing totals.
 
-- **Long context.** 96k tokens on a 12 GB B580 for Inkling; 128k+ for both families; the Pro cards'
-  recipes go up to 1M (300k tested so far, on a B60).
-- **Speculative decoding** with three drafters: copy drafting, the DSpark draft model, and DFlash2.
-- **Two setups per card.** Everything in VRAM for speed, or part of the model in system RAM for a
-  better quantization or more context.
-- **Live status.** The server logs prefill progress and instantaneous decode tok/s while a request
-  runs, plus llama.cpp-style timing totals when it finishes.
-- **One-command install.** `./install.sh` detects the card, picks the right model, and sets up the
-  server and opencode. Native or in Docker.
-
-## Layout
-
-- `src/` — the SYCL C++ engine. `inkcore` builds Inkling 2 Mini into `libinkling.so`;
-  `qwen4core` builds Qwen4 into `libarcane.so`.
-- `server/` — the OpenAI-compatible server (`inkling_server.py`), a thin Python driver over the
-  engine libraries; tokenizer and chat template are downloaded by `install.sh`.
-- `bench/`, `tests/`, `tools/` — benchmarks, correctness tests (verified against llama.cpp on CPU)
-  and probes.
-- `install.sh`, `Dockerfile`, `compose.yaml` — installer and container packaging.
+- **Two setups per card.** Everything in VRAM for speed, or part of the model in system RAM for a better
+  quantization or more context.
+- **One-command install.** `./install.sh` detects the card, picks the right model, and sets up the server and
+  opencode. Native or in Docker.
 
 ## Contents
 
 - [Quick start](#quick-start)
 - [Supported GPUs](#supported-gpus)
 - [Performance](#performance)
-- [Running Arcane](#running-arcane)
+- [Using Arcane](#using-arcane)
 - [Docker](#docker)
 - [Requirements](#requirements)
 - [How it works](#how-it-works)
@@ -64,11 +50,12 @@ a plan, and after one "Go ahead?" it:
    or reuses a copy already on disk, and the DFlash2 draft model for speculative decoding (full VRAM, 1 GB;
    `--no-dflash2` skips it)
 3. builds the engine for your card (a few minutes)
-4. sets up the server and, if you use opencode, adds the model to it
+4. sets up the `arcangel` service and, if you use opencode, adds the model to it
 5. starts the server and checks that it answers
 
-Running the installer again is safe and is also how you change card or setup. `./uninstall.sh` removes the
-service, the opencode entry and the settings (the model is kept unless you add `--models`).
+Then, in opencode, pick **Inkling 2 Mini (Arcane)**. Running the installer again is safe and is also how you
+change card or setup. `./uninstall.sh` removes the service, the opencode entry and the settings (the model is
+kept unless you add `--models`).
 
 <details><summary>Options for scripted installs</summary>
 
@@ -111,7 +98,7 @@ Every card has two recipes ([cards.tsv](cards.tsv)), and the installer asks whic
 
 - **Full VRAM**: the whole model on the GPU. The fastest, but the GPU's memory decides the quantization and
   the context.
-- **Offload**: the experts of the layers that run once per token stay in pinned system RAM, and the CPU
+- **Offload**: the experts of the 12 layers that run once per token stay in pinned system RAM, and the CPU
   computes them while the GPU does the rest. That leaves room for a better quantization (B570, B580, B50) or
   far more context (B60, B70). Generation is about 1/3 slower, and it needs ~32 GB of system RAM.
 
@@ -158,33 +145,59 @@ same model.
 |---|---|---|
 | 4k tokens | **984 tok/s** | ~225 tok/s |
 | 16k | **943** | |
+| 32k | **883** | |
+| 90k | **705** (131 s) | does not fit |
+
+**Speculative decoding** (on by default in the full-VRAM setups) guesses several tokens ahead and checks them in
+one batch: the output is the same, only faster. Copy drafting repeats text from the conversation (file rewrites,
+quoted code in edits), and the [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) draft model, a
+small drafter trained for Inkling 2 Mini, guesses new text; a draft is only checked as far as its own confidence
+says will pay, so the gain is largest on short contexts and edits, and smaller deep in a long one. DFlash2 takes
+0.3 GB of VRAM (a 1 GB download); `ARCANGEL_DFLASH2=off` or `install.sh --no-dflash2` leaves it out. All
+measurements, with and without each part: [PERF.md](PERF.md#where-things-stand-2026-11-29-arc-b580).
 
 ### Arc B580, offload
 
-UD-Q4_K_XL, 96k context, 4-bit K/V cache; ~32 GB of system RAM used.
+UD-Q4_K_XL, 96k context, 4-bit cache, Ryzen 5 5600X with 32 GB of DDR4.
 
-| | Arcane | llama.cpp |
+| | Offload (Q4_K_XL) | Full VRAM (Q2_K_XL), default, for comparison |
 |---|---|---|
 | Generation, short context | 44 tok/s | 79 tok/s |
 | Generation at 30k | 41 tok/s | 63 tok/s |
 | Prompt reading, 4k / 16k | 609 / 590 tok/s | 984 / 943 tok/s |
 | Weights on the GPU / in RAM | 8.1 / 8.3 GiB | 8.5 / 0 GiB |
 
+The CPU half reads the offloaded experts at what dual-channel DDR4 delivers (~37 GB/s); faster RAM (DDR5)
+speeds it up directly. On replayed real opencode traffic generation is a few tok/s lower than in the
+benchmark, because the cache of frequently used experts hits less often.
+
 ### Arc Pro B60 (24 GB)
+
+Reported by [@marcellbaan](https://github.com/marcellbaan) (Debian 13, through the Docker image):
 
 | Recipe | Result |
 |---|---|
-| full VRAM, 256k | 300k contexts run; see [PERF.md](PERF.md) |
-| offload, 1M | reads prompts at 60.8 tok/s at 128k |
+| full VRAM: Q4_K_XL, 256k, 8-bit | 51 tok/s generation, 44 at 30k, 864 tok/s prompt at 4k; long-context recall tests pass |
+| offload: Q4_K_XL, 1M, 4-bit | 35 tok/s generation; a fact hidden in a 300k-token prompt found |
 
 ### Arc Pro B70 (32 GB)
 
-| | |
+Reported by [@iwillnotbecomeu](https://github.com/iwillnotbecomeu) (Ubuntu 26.04 VM with the card passed through,
+oneAPI 2026.2.1), full-VRAM recipe: UD-Q4_K_XL, 512k context, 8-bit cache, at commit 3b3b202 (before the
+latest kernel speed-ups):
+
+| | Result |
 |---|---|
 | Load / VRAM | 18.4 s / 25.9 GiB |
 | Short coding prompt | **64.9 tok/s** generation |
+| 72k-token prompt | **970 tok/s** prompt reading, **50.8 tok/s** generation |
+
+Prompts up to ~72k tokens were run; the 512k context loads but has not been filled.
 
 ### Arc 140V (Lunar Lake)
+
+Reported by [@alpha2beta](https://github.com/alpha2beta) (Core Ultra 7 258V, 32 GB LPDDR5X-8533), UD-Q4_K_M,
+32k context:
 
 | | Arcane | llama.cpp (Vulkan + DSpark) |
 |---|---|---|
@@ -194,21 +207,26 @@ UD-Q4_K_XL, 96k context, 4-bit K/V cache; ~32 GB of system RAM used.
 | Refactor with copy drafting, 128k context | **29.6 tok/s** (98% of drafts accepted) | |
 | HumanEval (164 tasks) | 91.5% base / 88.4% plus | |
 
+On the slower integrated GPU the DSpark draft model pays off; on discrete cards copy drafting does.
 Details: [docs/arcangel_spec_decode.md](docs/arcangel_spec_decode.md).
 
 ### Accuracy
 
-Prefill and decode are bit-exact or near-bit-exact against llama.cpp reference runs; the test suite gates
-every change (see [Development](#development)).
+Every change is checked against llama.cpp's CPU output for the same model: the engine predicts the same top
+token on every step tested, with a KL divergence of 0.001-0.002 using the 8-bit K/V cache and 0.006-0.016
+using the 4-bit one. With the 4-bit cache it finds facts hidden at 10%, 55% and 95% of a 90k-token prompt,
+and 4 of 4 facts in a 60k multi-fact test. Speculative decoding does not change the output distribution:
+HumanEval / HumanEval+ (EvalPlus, 164 tasks, greedy, reasoning effort low, B580 with Q2_K_XL) score 94.5% /
+90.2% with the default setup at 92 tok/s, and 93.3% / 89.6% with speculative decoding off at 67 tok/s.
 
 How the speed was reached, including everything that was tried and did not work: [PERF.md](PERF.md).
 
-## Running Arcane
+## Using Arcane
 
 ```
-systemctl --user start arcane-server     # or, in the foreground: server/run.sh
-systemctl --user stop arcane-server      # frees the GPU memory
-journalctl --user -u arcane-server -f    # logs (live prefill/decode rates per request)
+systemctl --user start arcangel        # or, in the foreground: server/run.sh
+systemctl --user stop arcangel         # frees the GPU memory
+journalctl --user -u arcangel -f       # logs
 ```
 
 The API is at `http://127.0.0.1:8082/v1` with the model name `inkling-2-mini`. It has no authentication, so it
@@ -247,7 +265,7 @@ listens on localhost only.
 The installer adds this provider to `~/.config/opencode/opencode.json` (a backup is kept):
 
 ```json
-"arcane": {
+"arcangel": {
   "npm": "@ai-sdk/openai-compatible",
   "name": "Arcane",
   "options": { "baseURL": "http://127.0.0.1:8082/v1" },
@@ -268,8 +286,8 @@ Linux kernel 6.12+ with the `xe` driver and GPU firmware, and an Intel Xe2 GPU. 
 runtime and the checksum-verified tokenizer and chat template; the model is mounted from your disk.
 
 **With the installer:** `./install.sh --docker` (or answer "Docker" when it asks) downloads the model, creates
-`.env` with `make .env` and fills in your card's recipe, builds the image, and sets up the server to run
-`docker compose up`. For full-VRAM recipes it also puts the DFlash2 draft model next to the model (in the
+`.env` with `make .env` and fills in your card's recipe, builds the image, and sets up the `arcangel` service
+to run `docker compose up`. For full-VRAM recipes it also puts the DFlash2 draft model next to the model (in the
 folder mounted at `/models`) and turns speculative decoding on. An existing `.env` is backed up and only its
 recipe keys (`MODELS_DIR`, `MODEL`, `N_CTX`, `KV_BITS`, `INK_OFFLOAD`, `INK_AOT_TARGETS`, `ARCANGEL_SPEC`,
 `ARCANGEL_DFLASH2`) are changed.
@@ -284,7 +302,7 @@ recipe keys (`MODELS_DIR`, `MODEL`, `N_CTX`, `KV_BITS`, `INK_OFFLOAD`, `INK_AOT_
 
    On a multi-GPU host, find your Arc card's render device in `/dev/dri/by-path/` and pass it:
    `make .env RENDER_NODE=/dev/dri/renderD129`. If `.env` already exists, `make` leaves it alone: edit it
-   directly.
+   directly. (A `compose.env` from an older checkout can be renamed to `.env`.)
 
 2. Set your card's recipe from [cards.tsv](cards.tsv) in `.env`. The defaults are the B580 full-VRAM recipe
    with `~/models/Inkling-2-Mini-UD-Q2_K_XL.gguf` and `/dev/dri/renderD128`.
@@ -300,7 +318,7 @@ recipe keys (`MODELS_DIR`, `MODEL`, `N_CTX`, `KV_BITS`, `INK_OFFLOAD`, `INK_AOT_
 3. Build and start it:
 
    ```
-   docker compose run --rm --build --service-ports arcane
+   docker compose run --rm --build --service-ports arcangel
    ```
 
    Compose loads `.env`, builds the image and starts the server in the foreground, with your models directory
@@ -312,42 +330,81 @@ recipe keys (`MODELS_DIR`, `MODEL`, `N_CTX`, `KV_BITS`, `INK_OFFLOAD`, `INK_AOT_
 the same Intel runtime as the server:
 
 ```
-docker build --target diagnostics -t arcane:diagnostics .
+docker build --target diagnostics -t arcangel:diagnostics .
 ```
 
-Run it with `--entrypoint /opt/arcane/build/ink-probe`, your render node passed through and the model mounted
-at `/models`.
+Run it with `--entrypoint /opt/arcangel/build/ink-probe`, your render node passed through and the model mounted
+as for the server, and the container path of the GGUF after the image name. For a Pro B70, add
+`--build-arg INK_AOT_TARGETS=bmg_g31` to the build.
 
 ## Requirements
 
-- an Intel Xe2 GPU (see [Supported GPUs](#supported-gpus)) and kernel 6.12+ with the `xe` driver
-- for a native build: Intel oneAPI (the SYCL `icpx` compiler) and CMake; the installer sets both up
-- for the server: Python 3 with `jinja2`, `numpy` and `tokenizers` (`server/requirements.txt`)
-- Docker 25+ with BuildKit and the Compose plugin for the container route
+For the native route the installer checks and installs these (with sudo, after asking):
+
+- Linux 6.12+ with the `xe` (or `i915`) driver, and an Intel Xe2 GPU
+- Intel oneAPI DPC++/C++ compiler 2025.1 or newer (tested: 2026.0), Level Zero, and the Intel compute runtime
+  with `ocloc`
+- CMake 3.24+, Python 3.10+, and 10-20 GB of disk for the model
 
 | Distribution | Native install |
 |---|---|
 | Arch, CachyOS, Omarchy, EndeavourOS | tested end to end on a B580 |
 | Ubuntu 24.04, 25.10 | packages and build tested (container, no GPU); adds Intel's oneAPI repository, and on 24.04 Intel's graphics PPA |
-| Fedora | oneAPI repository install; compiler and runtime verified |
+| Fedora 43 | packages and build tested (container, no GPU); adds Intel's oneAPI repository |
+| Debian 13 | no Intel GPU runtime packages: use the Docker route (the installer recommends it there) |
+| others | install the list above yourself, or use Docker |
+
+Before downloading anything, the installer checks the compiler version, the kernel, the GPU driver and that
+Level Zero can see the GPU, so a missing piece shows up in seconds rather than after a 10 GB download.
 
 ## How it works
 
-- **One engine, two cores.** All weights stay GGUF; each model family gets a specialized SYCL core
-  (`inkcore`, `qwen4core`) exposed as a shared library the Python server drives.
-- **Xe2 first.** Attention and MoE kernels are written against the XMX matrix units, with AOT
-  compilation per card family (`bmg_g21`, `bmg_g31`, `lnl_m`), so there is no JIT at load time.
-- **Quantization where it pays.** NVFP4 and Q8_0-packed experts, 4- or 8-bit K/V caches, and fused
-  dequantize-matmul paths; formats that don't fit the kernels are rejected at load, not emulated.
-- **Speculative decoding** with three drafters (copy drafting, DSpark, DFlash2) and batched
-  verification; drafts are verified in one batched pass, so a rejected guess costs almost nothing.
-- **Offload without spills.** Expert layers can live in pinned system RAM with a hot-expert cache in
-  VRAM; the engine sizes everything at startup and refuses to run if it would overflow.
+Inkling 2 Mini is a mixture-of-experts model (128 experts, 8 used per token) with looped layers: its 24
+layers run as 48 layer visits. Arcane is SYCL C++ on Level Zero. `inkcore` builds Inkling 2 Mini into `build/libinkling.so`; `qwen4core` (src/qwen4_*) builds Qwen4 into `build/libarcane.so`; the server (`server/inkling_server.py`) drives either through the same C API:
+
+- **Kernels per weight format** for the model's quantization formats (IQ1_S, IQ2_*, Q2_0, NVFP4, MXFP4,
+  Q4_K-Q8_0, ...), bit-exact with ggml. Weights are repacked losslessly at load into layouts that suit the GPU.
+- **Prompt reading** on the XMX matrix units: grouped expert GEMMs and flash attention.
+- **Generation** as a recorded SYCL graph, with int8 (DP4A) experts and attention.
+- **K/V cache** in int8 or 4-bit, which is what makes 96k fit on 12 GB.
+- **Expert offloading**: pinned host memory, AVX2 CPU kernels running alongside the GPU, a VRAM cache of the
+  most-used experts, and the copy engine streaming offloaded experts in for prompts.
+- **Speculative decoding**: batched verification of 2-8 drafted tokens in recorded graphs, with expert kernels
+  that read each shared expert once; drafts from the conversation (copy drafting) and the DFlash2 draft model
+  (5 block-diffusion layers over the target's hidden states, run natively at 4 bits), with a policy that checks
+  0, 1, 3 or 7 drafted tokens by the drafter's confidence and the measured costs; sampling on the GPU.
+
+[SPEC.md](SPEC.md) walks through the forward pass; [PERF.md](PERF.md) records what made it fast and what did
+not; [docs/](docs) holds the speculative-decoding design notes.
+
+<details><summary>Repository layout</summary>
+
+| Path | What |
+|---|---|
+| `install.sh`, `uninstall.sh`, `cards.tsv` | installer and the per-card recipes |
+| `Dockerfile`, `compose.yaml`, `Makefile`, `.env.example` | the Docker route |
+| `server/` | OpenAI-compatible server (`inkling_server.py`, `run.sh`) |
+| `src/gguf_file.*`, `src/device.*` | GGUF reader, GPU selection |
+| `src/quant.h`, `src/quant_tables.h` | the weight formats (tables generated by `tools/gen_tables.py`) |
+| `src/model.*` | weights, the 48-visit schedule, repacking, offloading, memory checks |
+| `src/engine.*` | naive reference forward pass (f32, one token at a time) |
+| `src/kernels.h` | shared kernel helpers: per-format dot products and decoders |
+| `src/fast.*` | `FastEngine`: generation (graph replay), K/V cache, snapshots, expert cache |
+| `src/prefill.cpp` | prompt reading: XMX GEMMs, grouped experts, flash attention |
+| `src/cpu_experts.*` | CPU expert kernels for offloading |
+| `src/verify.cpp`, `src/dspark.*` | batched verification, the DSpark draft engine |
+| `src/qwen4_model.*`, `src/qwen4_engine.*`, `src/dflash2.*` | the Qwen4 core (built as `build/libarcane.so`) |
+| `src/capi.cpp` | C API for both cores |
+| `tests/`, `tools/`, `bench/` | correctness tests, benchmarks, request-level and long-context tests |
+| `docs/` | design notes |
+
+</details>
 
 ## Development
 
 ```
-cmake -B build -DCMAKE_CXX_COMPILER=icpx -DINK_AOT_TARGETS=bmg_g21
+source /opt/intel/oneapi/setvars.sh
+cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=icpx -DCMAKE_BUILD_TYPE=Release -DINK_AOT_TARGETS=bmg_g21
 cmake --build build
 ```
 
@@ -381,7 +438,7 @@ support. Configure with `-DINK_LLAMA_TESTS=ON -DINK_LLAMA_DIR=path/to/llama.cpp`
 ```
 build/ref-dump $M ref/p1 "The capital of France is Paris. The capital of Germany is Berlin. The capital of Italy is" 2
 build/test-forward $M ref/p1 prefill                   # also ref | fast | graph; expect MATCH, KL ~0.001-0.002
-tests/format_test.sh build $M ~/arcane-format-test     # Q8_0 / Q5_K expert formats
+tests/format_test.sh build $M ~/arcangel-format-test   # Q8_0 / Q5_K expert formats
 ```
 
 `ref-dump` must stay CPU-only (`devices={nullptr}`, `op_offload=false`), so it never loads a second copy of
