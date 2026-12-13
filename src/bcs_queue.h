@@ -228,6 +228,21 @@ public:
             {sig, sycl::ext::oneapi::level_zero::ownership::keep}, ctx_);
     }
 
+    // Asynchronously copy a single contiguous buffer [src, src+bytes) -> dst on BCS.
+    sycl::event copy_raw_async(void * dst, const void * src, size_t bytes, const sycl::event * wait0 = nullptr) {
+        ze_event_handle_t w = nullptr;
+        uint32_t nw = 0;
+        if (wait0) {
+            keep_alive_.push_back(*wait0);
+            w = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(keep_alive_.back());
+            nw = 1;
+        }
+        ze_event_handle_t sig = evs_[used_++];
+        fn_cl_copy_(cl_, dst, src, bytes, sig, nw, nw ? &w : nullptr);
+        return sycl::make_event<sycl::backend::ext_oneapi_level_zero>(
+            {sig, sycl::ext::oneapi::level_zero::ownership::keep}, ctx_);
+    }
+
     // Caller must ensure compute queue has finished waiting on all returned events before calling reset().
     void reset() {
         if (!ok_ || used_ == 0) return;

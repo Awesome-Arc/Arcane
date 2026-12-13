@@ -192,13 +192,13 @@ constexpr int QGT = 32, QGR = 128, QGK = 128, QGNS = QGR / 16, QGMT = QGT / 8 / 
 enum QGxMode { QGX_SWIGLU, QGX_ADD };
 
 template <uint32_t T, int MODE, typename XT>
-void k_q4_gxmm(sycl::queue & q, const WRef w, int cols, int rows_e, const XT * x, size_t xs, int pdiv,
-               const int32_t * pairs, const int32_t * tiles, int max_tiles, const float * pw,
-               float * y, size_t ys, sycl::half * act, int nff, int tdiv,
-               const int32_t * tile_off, int e0, int e1) {
+sycl::event k_q4_gxmm(sycl::queue & q, const WRef w, int cols, int rows_e, const XT * x, size_t xs, int pdiv,
+                      const int32_t * pairs, const int32_t * tiles, int max_tiles, const float * pw,
+                      float * y, size_t ys, sycl::half * act, int nff, int tdiv,
+                      const int32_t * tile_off, int e0, int e1) {
     const int rtiles = rows_e / QGR;
     const bool ragged = (cols % QGK) != 0;
-    q.submit([&](sycl::handler & cgh) {
+    return q.submit([&](sycl::handler & cgh) {
         sycl::local_accessor<sycl::half, 1> sA(QGT * QGK, cgh);
         constexpr int SB = QGK * QGR > 2 * RPG * QGMT * 128 ? QGK * QGR : 2 * RPG * QGMT * 128;
         using Half2 = sycl::vec<sycl::half, 2>;
@@ -1507,7 +1507,7 @@ Qwen4Engine::Qwen4Engine(sycl::queue & q, const GgufFile & file, int n_ctx, int 
     d_shexp_u_ = dev_alloc<float>((size_t) TB_ * hp_.n_ff_shexp);
     d_shexp_out_ = dev_alloc<float>((size_t) TB_ * D);
 
-    // Staging buffer sized for `stage_slice_e_` experts of the largest offloaded layer's (gate_up + down)
+    // Double-buffered staging: 2 x 16 experts = 32 experts total VRAM (~76 MiB) + 2 x ~38 MiB pinned host bounce for BCS DMA
     size_t max_exp_pair = 0;
     for (int il = 0; il < hp_.n_layer; ++il) {
         if (!model_->offloaded[il]) continue;
@@ -1518,9 +1518,14 @@ Qwen4Engine::Qwen4Engine(sycl::queue & q, const GgufFile & file, int n_ctx, int 
         max_exp_pair = std::max(max_exp_pair, one_e(model_->layers[il].gate_up) + one_e(model_->layers[il].down));
     }
     if (max_exp_pair > 0) {
-        stage_slice_e_ = 32;
+        stage_slice_e_ = 16;
         moe_stage_bytes_ = (size_t) stage_slice_e_ * max_exp_pair + 4096;
-        d_moe_stage_ = dev_alloc<uint8_t>(moe_stage_bytes_);
+        for (int b = 0; b < 2; ++b) {
+            d_moe_stage_[b] = dev_alloc<uint8_t>(moe_stage_bytes_);
+            h_moe_stage_[b] = sycl::malloc_host<uint8_t>(moe_stage_bytes_, q_);
+            if (!h_moe_stage_[b]) throw std::runtime_error("qwen4: pinned bounce alloc failed");
+        }
+        bcs_ = std::make_unique<BcsQueue>(q_);
     }
 
     d_logits_ = dev_alloc<float>((size_t) hp_.n_vocab);
@@ -1540,6 +1545,9 @@ Qwen4Engine::Qwen4Engine(sycl::queue & q, const GgufFile & file, int n_ctx, int 
 
 Qwen4Engine::~Qwen4Engine() {
     drain_on_teardown(q_);
+    bcs_.reset();
+    for (int b = 0; b < 2; ++b)
+        if (h_moe_stage_[b]) sycl::free(h_moe_stage_[b], q_);
     kv_vmm_.release();
     for (void * p : allocs_) sycl::free(p, q_);
 }
@@ -1790,9 +1798,9 @@ void Qwen4Engine::run_moe(int il, int ntok) {
                                                           d_block_out_, D, nullptr, nff, n_used, nullptr, 0, n_exp);
             });
         } else {
-            // Stage offloaded experts in slices of `stage_slice_e_` experts to keep VRAM footprint tiny (< 100 MiB).
+            // 3-stage pipeline: CPU pack into pinned bounce -> async BCS DMA -> GPU k_q4_gxmm ping-pong.
             auto align256 = [](size_t n) { return (n + 255) & ~size_t(255); };
-            auto stage_slice = [&](const W & src, int e0, int cnt, size_t & off) -> WRef {
+            auto pack_slice = [&](const W & src, int e0, int cnt, uint8_t * h_dst, uint8_t * d_dst, size_t & off) -> WRef {
                 const size_t r0 = (size_t) e0 * (size_t) src.ne[1];
                 const size_t rc = (size_t) cnt * (size_t) src.ne[1];
                 WRef wr{};
@@ -1800,41 +1808,56 @@ void Qwen4Engine::run_moe(int il, int ntok) {
                 wr.arb = src.aux_row_bytes;
                 wr.arb2 = src.aux2_row_bytes;
                 const size_t b0 = rc * src.row_bytes;
-                wr.p = d_moe_stage_ + off;
-                q_.memcpy(d_moe_stage_ + off, src.p + r0 * src.row_bytes, b0);
+                wr.p = d_dst + off;
+                std::memcpy(h_dst + off, src.p + r0 * src.row_bytes, b0);
                 off += align256(b0);
                 if (src.aux) {
                     const size_t b1 = rc * src.aux_row_bytes;
-                    wr.a = d_moe_stage_ + off;
-                    q_.memcpy(d_moe_stage_ + off, src.aux + r0 * src.aux_row_bytes, b1);
+                    wr.a = d_dst + off;
+                    std::memcpy(h_dst + off, src.aux + r0 * src.aux_row_bytes, b1);
                     off += align256(b1);
                 }
                 if (src.aux2) {
                     const size_t b2 = rc * src.aux2_row_bytes;
-                    wr.a2 = d_moe_stage_ + off;
-                    q_.memcpy(d_moe_stage_ + off, src.aux2 + r0 * src.aux2_row_bytes, b2);
+                    wr.a2 = d_dst + off;
+                    std::memcpy(h_dst + off, src.aux2 + r0 * src.aux2_row_bytes, b2);
                     off += align256(b2);
                 }
                 return wr;
             };
-            for (int e0 = 0; e0 < n_exp; e0 += stage_slice_e_) {
+            const bool use_bcs = (bcs_ && bcs_->ok());
+            sycl::event ev_comp[2];
+            bool has_comp[2] = {false, false};
+            int s_idx = 0;
+            for (int e0 = 0; e0 < n_exp; e0 += stage_slice_e_, ++s_idx) {
+                const int buf = s_idx & 1;
+                if (has_comp[buf]) ev_comp[buf].wait();
                 const int cnt = std::min(stage_slice_e_, n_exp - e0);
                 const int e1 = e0 + cnt;
                 size_t off = 0;
-                const WRef w_gu = stage_slice(L.gate_up, e0, cnt, off);
-                const WRef w_dn = stage_slice(L.down, e0, cnt, off);
-                const int slice_max_tiles = std::min(max_tiles, n_pairs + cnt);
+                const WRef w_gu = pack_slice(L.gate_up, e0, cnt, h_moe_stage_[buf], d_moe_stage_[buf], off);
+                const WRef w_dn = pack_slice(L.down, e0, cnt, h_moe_stage_[buf], d_moe_stage_[buf], off);
+                if (use_bcs) {
+                    sycl::event ev_bcs = bcs_->copy_raw_async(d_moe_stage_[buf], h_moe_stage_[buf], off, nullptr);
+                    q_.ext_oneapi_submit_barrier({ev_bcs});
+                } else {
+                    q_.memcpy(d_moe_stage_[buf], h_moe_stage_[buf], off);
+                }
+                const int slice_max_tiles = std::min(max_tiles, n_pairs / QGT + cnt + 2);
                 dispatch_q4_mm(L.gate_up.ktype, [&](auto tag) {
                     k_q4_gxmm<tag.value, QGX_SWIGLU, float>(q_, w_gu, D, 2 * nff, d_cur_, D, n_used,
                                                             d_pairs_, d_tiles_, slice_max_tiles, nullptr,
                                                             nullptr, 0, d_moe_act_h_, nff, n_used, d_tile_off_, e0, e1);
                 });
                 dispatch_q4_mm(L.down.ktype, [&](auto tag) {
-                    k_q4_gxmm<tag.value, QGX_ADD, sycl::half>(q_, w_dn, nff, D, d_moe_act_h_, nff, 1,
-                                                              d_pairs_, d_tiles_, slice_max_tiles, d_exp_wts_,
-                                                              d_block_out_, D, nullptr, nff, n_used, d_tile_off_, e0, e1);
+                    ev_comp[buf] = k_q4_gxmm<tag.value, QGX_ADD, sycl::half>(q_, w_dn, nff, D, d_moe_act_h_, nff, 1,
+                                                                             d_pairs_, d_tiles_, slice_max_tiles, d_exp_wts_,
+                                                                             d_block_out_, D, nullptr, nff, n_used, d_tile_off_, e0, e1);
                 });
+                has_comp[buf] = true;
             }
+            q_.wait();
+            if (use_bcs) bcs_->reset();
         }
     }
 
