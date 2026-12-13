@@ -22,10 +22,16 @@ public:
     CpuExperts & operator=(const CpuExperts &) = delete;
 
     static bool supports(uint32_t ktype);
+    static bool supports_swiglu(uint32_t ktype);
 
     // y[D] = sum_k wts[k] * dscale[e_k] * down_e(SITU(gate_e(x) * gscale, up_e(x) * gscale)), e_k = ids[k]
     void run(const W & gate_up, const float * gscale, const W & down, const float * dscale, const float * x,
              const int32_t * ids, const float * wts, int n_used, int n_ff, int D, float beta, float lb, float * y);
+
+    // Qwen4 MoE: y[D] = sum_k wts[k] * down_e(silu(gate_e(x)) * up_e(x)), gate_up is merged [D, 2*n_ff, E]
+    void run_swiglu(const W & gate_up, const W & down, const float * x, const int32_t * ids, const float * wts,
+                    int n_used, int n_ff, int D, float * y);
+
     int threads() const { return (int) workers_.size() + 1; }
 
 private:
@@ -40,7 +46,7 @@ private:
     std::atomic<bool> stop_{false};
     bool avx2_ = false;
     std::vector<int8_t> xq_, aq_;
-    std::vector<float> xd_, ad_, act_;
+    std::vector<float> xd_, xs_, ad_, as_, act_;
 };
 
 }  // namespace ink

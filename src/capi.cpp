@@ -8,6 +8,7 @@
 #include "fast.h"
 #include "gguf_file.h"
 #include "model.h"
+#include "qwen4_engine.h"
 
 #include <algorithm>
 #include <chrono>
@@ -119,7 +120,10 @@ std::unique_ptr<EngineBase> open_engine_for_gguf(sycl::queue & q, const GgufFile
     if (arch.empty() || arch.rfind("inkling", 0) == 0) {
         return std::make_unique<InklingEngineAdapter>(q, file, n_ctx, prompt_chunk, kv_bits);
     }
-    throw std::runtime_error("arcane: unsupported general.architecture='" + arch + "' (supported: inkling*)");
+    if (arch == "qwen4exp") {
+        return std::make_unique<Qwen4Engine>(q, file, n_ctx, prompt_chunk, kv_bits);
+    }
+    throw std::runtime_error("arcane: unsupported general.architecture='" + arch + "' (supported: inkling*, qwen4exp)");
 }
 
 }  // namespace ink
