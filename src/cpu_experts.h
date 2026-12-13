@@ -33,6 +33,7 @@ public:
                     int n_used, int n_ff, int D, float * y);
 
     int threads() const { return (int) workers_.size() + 1; }
+    void parallel_run(int n, const std::function<void(int, int)> & fn) { parallel(n, fn); }
 
 private:
     void parallel(int n, const std::function<void(int, int)> & fn);  // fn(begin, end) over [0, n) in chunks

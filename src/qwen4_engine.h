@@ -181,13 +181,14 @@ private:
     int32_t * d_arg_i_ = nullptr;     // [256]
     int32_t * d_tok_out_ = nullptr;   // [1]
 
-    // Host staging buffers
+    // Host staging buffers (small pinned buffers for zero-copy decode MoE & PLE H2D/D2H)
     std::vector<int32_t> tok_hist_;
-    std::vector<float> ple_host_;
+    float * h_ple_emb_ = nullptr;
     std::vector<float> logits_;
-    std::vector<float> h_moe_x_, h_moe_y_;
-    std::vector<int32_t> h_moe_ids_;
-    std::vector<float> h_moe_wts_;
+    float * h_moe_x_ = nullptr;
+    float * h_moe_y_ = nullptr;
+    int32_t * h_moe_ids_ = nullptr;
+    float * h_moe_wts_ = nullptr;
 
     std::map<int, Snapshot> snaps_;
 };

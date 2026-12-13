@@ -1482,7 +1482,8 @@ Qwen4Engine::Qwen4Engine(sycl::queue & q, const GgufFile & file, int n_ctx, int 
         d_ple_val_ = dev_alloc<float>((size_t) TB_ * D);
         d_ple_gated_ = dev_alloc<float>((size_t) TB_ * hc_dim);
         d_ple_normed_ = dev_alloc<float>((size_t) TB_ * hc_dim);
-        ple_host_.resize((size_t) TB_ * hp_.ple_n_heads * hp_.ple_head_dim);
+        h_ple_emb_ = sycl::malloc_host<float>((size_t) TB_ * hp_.ple_n_heads * hp_.ple_head_dim, q_);
+        if (!h_ple_emb_) throw std::runtime_error("qwen4: pinned ple host alloc failed");
     }
 
     d_qkvz_ = dev_alloc<float>((size_t) TB_ * (hp_.gdn_conv_dim() + hp_.gdn_val_dim()));
@@ -1557,10 +1558,12 @@ Qwen4Engine::Qwen4Engine(sycl::queue & q, const GgufFile & file, int n_ctx, int 
     d_tok_out_ = dev_alloc<int32_t>(1);
 
     logits_.resize((size_t) hp_.n_vocab);
-    h_moe_x_.resize((size_t) D);
-    h_moe_y_.resize((size_t) D);
-    h_moe_ids_.resize((size_t) hp_.n_used);
-    h_moe_wts_.resize((size_t) hp_.n_used);
+    h_moe_x_ = sycl::malloc_host<float>((size_t) D, q_);
+    h_moe_y_ = sycl::malloc_host<float>((size_t) D, q_);
+    h_moe_ids_ = sycl::malloc_host<int32_t>((size_t) hp_.n_used, q_);
+    h_moe_wts_ = sycl::malloc_host<float>((size_t) hp_.n_used, q_);
+    if (!h_moe_x_ || !h_moe_y_ || !h_moe_ids_ || !h_moe_wts_)
+        throw std::runtime_error("qwen4: pinned decode MoE host alloc failed");
 
     reset_state();
     q_.wait();
@@ -1571,6 +1574,11 @@ Qwen4Engine::~Qwen4Engine() {
     bcs_.reset();
     for (int b = 0; b < 2; ++b)
         if (h_moe_stage_[b]) sycl::free(h_moe_stage_[b], q_);
+    if (h_ple_emb_) sycl::free(h_ple_emb_, q_);
+    if (h_moe_x_) sycl::free(h_moe_x_, q_);
+    if (h_moe_y_) sycl::free(h_moe_y_, q_);
+    if (h_moe_ids_) sycl::free(h_moe_ids_, q_);
+    if (h_moe_wts_) sycl::free(h_moe_wts_, q_);
     kv_vmm_.release();
     for (void * p : allocs_) sycl::free(p, q_);
 }
@@ -1633,50 +1641,43 @@ void Qwen4Engine::gather_ple_host(const int * tokens, int ntok, int pos0) {
     const int32_t eos = hp_.ple_eos_id;
     const size_t row_bytes = ple.row_bytes;
 
-    auto worker = [&](int t_lo, int t_hi) {
-        std::vector<uint8_t> raw(row_bytes);
-        int64_t ctx[8];
-        for (int t = t_lo; t < t_hi; ++t) {
-            const int p = pos0 + t;
-            ctx[0] = tokens[t];
-            bool cut = false;
-            for (int s = 1; s < n_gram; ++s) {
-                const int32_t prev = (!cut && p - s >= 0) ? tok_hist_[p - s] : -1;
-                cut = cut || prev < 0 || prev == eos;
-                ctx[s] = cut ? eos : prev;
-            }
-            float * out_tok = ple_host_.data() + (size_t) t * n_heads * hdim;
-            for (int n = 2; n <= n_gram; ++n) {
-                uint64_t mixed = (uint64_t) ctx[0] * hp_.ple_multipliers[0];
-                for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * hp_.ple_multipliers[j];
-                const int base = (n - 2) * per_gram;
-                for (int g = 0; g < per_gram; ++g) {
-                    const int h = base + g;
-                    const uint64_t row = mixed % hp_.ple_head_vocab[h] + hp_.ple_head_offsets[h];
-                    const off_t off = (off_t) (ple.file_offset + row * row_bytes);
-                    const ssize_t got = ::pread(ple.fd, raw.data(), row_bytes, off);
-                    if (got != (ssize_t) row_bytes)
-                        throw std::runtime_error("qwen4: PLE pread failed at row " + std::to_string(row));
-                    decode_ple_row_cpu(ple.type, raw.data(), hdim, ple.scale, out_tok + (size_t) h * hdim);
-                }
+    // Precompute all (ntok * n_heads) row indices on host (~0.5 us for decode)
+    std::vector<uint64_t> rows((size_t) ntok * n_heads);
+    int64_t ctx[8];
+    for (int t = 0; t < ntok; ++t) {
+        const int p = pos0 + t;
+        ctx[0] = tokens[t];
+        bool cut = false;
+        for (int s = 1; s < n_gram; ++s) {
+            const int32_t prev = (!cut && p - s >= 0) ? tok_hist_[p - s] : -1;
+            cut = cut || prev < 0 || prev == eos;
+            ctx[s] = cut ? eos : prev;
+        }
+        for (int n = 2; n <= n_gram; ++n) {
+            uint64_t mixed = (uint64_t) ctx[0] * hp_.ple_multipliers[0];
+            for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * hp_.ple_multipliers[j];
+            const int base = (n - 2) * per_gram;
+            for (int g = 0; g < per_gram; ++g) {
+                const int h = base + g;
+                rows[(size_t) t * n_heads + h] = mixed % hp_.ple_head_vocab[h] + hp_.ple_head_offsets[h];
             }
         }
-    };
-
-    if (ntok < 16) {
-        worker(0, ntok);
-    } else {
-        const int nt = std::min(ntok, std::max(1, cpu_experts_.threads()));
-        std::vector<std::thread> ths;
-        ths.reserve((size_t) nt);
-        for (int i = 0; i < nt; ++i) {
-            const int lo = (ntok * i) / nt;
-            const int hi = (ntok * (i + 1)) / nt;
-            ths.emplace_back(worker, lo, hi);
-        }
-        for (auto & th : ths) th.join();
     }
-    q_.memcpy(d_ple_emb_, ple_host_.data(), (size_t) ntok * n_heads * hdim * sizeof(float));
+
+    // Parallelize all (ntok * n_heads) NVMe pread() + dequant calls across persistent worker threads (even for ntok == 1!)
+    const int total_items = ntok * n_heads;
+    cpu_experts_.parallel_run(total_items, [&](int lo, int hi) {
+        uint8_t raw[256];
+        for (int item = lo; item < hi; ++item) {
+            const uint64_t row = rows[(size_t) item];
+            const off_t off = (off_t) (ple.file_offset + row * row_bytes);
+            const ssize_t got = ::pread(ple.fd, raw, row_bytes, off);
+            if (got != (ssize_t) row_bytes)
+                throw std::runtime_error("qwen4: PLE pread failed at row " + std::to_string(row));
+            decode_ple_row_cpu(ple.type, raw, hdim, ple.scale, h_ple_emb_ + (size_t) item * hdim);
+        }
+    });
+    q_.memcpy(d_ple_emb_, h_ple_emb_, (size_t) total_items * hdim * sizeof(float));
 }
 
 void Qwen4Engine::run_ple(int il, int ntok, float * res_hc) {
@@ -1786,9 +1787,13 @@ void Qwen4Engine::run_moe(int il, int ntok, const float * cur_in, float * out_bu
     run_matvec_or_gemm(L.gate_inp, x_cur, D, d_router_, n_exp, ntok);
     k_q4_route(q_, d_router_, d_exp_ids_, d_exp_wts_, ntok, n_exp, n_used);
 
-    // 2. Routed MoE
+    // 2. Routed MoE + Shared Expert (overlapped on GPU while CPU computes offloaded decode MoE!)
     if (ntok == 1) {
         if (!model_->offloaded[il]) {
+            run_matvec_or_gemm(L.gate_shexp, x_cur, D, d_shexp_g_, hp_.n_ff_shexp, 1);
+            run_matvec_or_gemm(L.up_shexp, x_cur, D, d_shexp_u_, hp_.n_ff_shexp, 1);
+            k_q4_swiglu_inplace(q_, d_shexp_g_, d_shexp_u_, (size_t) hp_.n_ff_shexp);
+            run_matvec_or_gemm(L.down_shexp, d_shexp_g_, hp_.n_ff_shexp, d_shexp_out_, D, 1);
             dispatch_q4_mm(L.gate_up.ktype, [&](auto tag) {
                 k_q4_moe_gate_up_swiglu<tag.value>(q_, wref(L.gate_up), D, nff, x_cur, d_exp_ids_, n_used, d_moe_act_f_);
             });
@@ -1796,14 +1801,20 @@ void Qwen4Engine::run_moe(int il, int ntok, const float * cur_in, float * out_bu
                 k_q4_moe_down_sum<tag.value>(q_, wref(L.down), nff, D, d_moe_act_f_, d_exp_ids_, d_exp_wts_, n_used, y_out);
             });
         } else {
-            q_.memcpy(h_moe_x_.data(), x_cur, (size_t) D * sizeof(float));
-            q_.memcpy(h_moe_ids_.data(), d_exp_ids_, (size_t) n_used * sizeof(int32_t));
-            q_.memcpy(h_moe_wts_.data(), d_exp_wts_, (size_t) n_used * sizeof(float));
+            // Pull x, ids, wts into pinned host memory first, then overlap GPU shexp with CPU run_swiglu()!
+            q_.memcpy(h_moe_x_, x_cur, (size_t) D * sizeof(float));
+            q_.memcpy(h_moe_ids_, d_exp_ids_, (size_t) n_used * sizeof(int32_t));
+            q_.memcpy(h_moe_wts_, d_exp_wts_, (size_t) n_used * sizeof(float));
             q_.wait();
-            cpu_experts_.run_swiglu(L.gate_up, L.down, h_moe_x_.data(), h_moe_ids_.data(), h_moe_wts_.data(),
-                                    n_used, nff, D, h_moe_y_.data());
-            q_.memcpy(y_out, h_moe_y_.data(), (size_t) D * sizeof(float));
+            run_matvec_or_gemm(L.gate_shexp, x_cur, D, d_shexp_g_, hp_.n_ff_shexp, 1);
+            run_matvec_or_gemm(L.up_shexp, x_cur, D, d_shexp_u_, hp_.n_ff_shexp, 1);
+            k_q4_swiglu_inplace(q_, d_shexp_g_, d_shexp_u_, (size_t) hp_.n_ff_shexp);
+            run_matvec_or_gemm(L.down_shexp, d_shexp_g_, hp_.n_ff_shexp, d_shexp_out_, D, 1);
+            cpu_experts_.run_swiglu(L.gate_up, L.down, h_moe_x_, h_moe_ids_, h_moe_wts_, n_used, nff, D, h_moe_y_);
+            q_.memcpy(y_out, h_moe_y_, (size_t) D * sizeof(float));
         }
+        k_q4_shexp_gate_add(q_, x_cur, (const float *) L.gate_inp_shexp.p, d_shexp_out_, y_out, 1, D);
+        return;
     } else {
         const int n_pairs = ntok * n_used;
         k_q4_moe_bucket(q_, d_exp_ids_, n_pairs, n_exp, d_exp_cnt_, d_pairs_, d_tiles_, d_tile_off_);
@@ -1903,19 +1914,19 @@ void Qwen4Engine::run_forward(const int * tokens, int ntok, int pos0, bool compu
     if (pos0 == 0) reset_state();
     kv_vmm_.ensure_committed(pos0 + ntok);
 
-    // 1. Gather PLE embeddings from NVMe on host (updates tok_hist_ and copies to d_ple_emb_)
-    gather_ple_host(tokens, ntok, pos0);
-
-    // 2. Embed tokens -> replicate across hc_mult streams into d_res_hc_
+    // 1. Embed tokens -> replicate across hc_mult streams into d_res_hc_ (submits async to GPU so Layer 0 overlaps PLE pread!)
     q_.memcpy(d_toks_, tokens, (size_t) ntok * sizeof(int32_t));
     dispatch_q4_embed(model_->tok_embd.type, [&](auto tag) {
         k_q4_embed<tag.value>(q_, wref(model_->tok_embd), d_toks_, d_res_hc_, ntok, hp_.n_embd, hp_.hc_mult);
     });
 
-    // 3. Run all 40 trunk layers
+    // 2. Run all 40 trunk layers (gather PLE right before ple_layer so it overlaps Layer 0's GPU execution!)
     for (int il = 0; il < hp_.n_layer; ++il) {
         const auto & L = model_->layers[il];
-        if (il == hp_.ple_layer) run_ple(il, ntok);
+        if (il == hp_.ple_layer) {
+            gather_ple_host(tokens, ntok, pos0);
+            run_ple(il, ntok);
+        }
 
         run_hc_pre(d_res_hc_, L.hc_attn_norm, L.hc_attn_down_inject, L.hc_attn_down, L.hc_attn_inject, L.hc_attn_up, ntok, true);
         if (hp_.is_recr[il]) run_gdn(il, ntok);
