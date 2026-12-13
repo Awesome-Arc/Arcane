@@ -19,7 +19,7 @@ set(INK_AOT_TARGETS "bmg_g21" CACHE STRING "Battlemage chips to compile for (bmg
 option(INK_PRECISE_FP32 "Disable fast-math and enforce IEEE-754 FP32 rounding on host and device (opt-in)" OFF)
 
 set(INK_SYCL_FLAGS -fsycl)
-set(INK_SYCL_LINK_FLAGS -fsycl-device-code-split=per_source)
+set(INK_SYCL_LINK_FLAGS)
 if(INK_AOT)
   string(REPLACE "," ";" _ink_targets "${INK_AOT_TARGETS}")
   list(TRANSFORM _ink_targets PREPEND "intel_gpu_")
@@ -62,7 +62,7 @@ add_library(qwen4core STATIC
 )
 target_include_directories(qwen4core PUBLIC src third_party)
 target_compile_options(qwen4core PUBLIC ${INK_SYCL_FLAGS} -Wall -Wextra)
-target_link_options(qwen4core PUBLIC ${INK_SYCL_FLAGS} ${INK_SYCL_LINK_FLAGS})
+target_link_options(qwen4core PUBLIC ${INK_SYCL_FLAGS} ${INK_SYCL_LINK_FLAGS} -fsycl-device-code-split=per_source)
 
 add_executable(test-qwen4 tools/test_qwen4.cpp)
 target_link_libraries(test-qwen4 PRIVATE qwen4core)
