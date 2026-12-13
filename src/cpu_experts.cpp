@@ -302,8 +302,119 @@ DotFn pick(uint32_t ktype, bool avx2) {
     throw std::runtime_error("cpu experts: unsupported format");
 }
 
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vnni")))
+inline float hsum512(__m512 v) {
+    return _mm512_reduce_add_ps(v);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vnni")))
+float dot_q4kr_avx512(const W & w, size_t row, int cols, const int8_t * xq, const float * xd, const float * xs) {
+    const uint8_t * v = w.p + row * w.row_bytes;
+    const uint8_t * a = w.aux + row * w.aux_row_bytes;
+    const uint8_t * a2 = w.aux2 + row * w.aux2_row_bytes;
+    const __m512i m4 = _mm512_set1_epi8(0x0F);
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 acc = _mm512_setzero_ps();
+    float msum = 0.0f;
+    for (int b = 0; b < cols / 256; ++b) {
+        const float d = h2f(a2 + 4 * b), dmin = h2f(a2 + 4 * b + 2);
+        for (int h = 0; h < 2; ++h) {
+            const int g0 = 2 * h;
+            const __m512i raw = _mm512_loadu_si512((const void *) (v + 128 * b + 64 * h));
+            const __m512i lo = _mm512_and_si512(raw, m4);
+            const __m512i hi = _mm512_and_si512(_mm512_srli_epi16(raw, 4), m4);
+            const int c0 = 8 * b + 2 * g0, c1 = c0 + 1, c2 = c0 + 2, c3 = c0 + 3;
+            const __m256i x0 = _mm256_loadu_si256((const __m256i *) (xq + 32 * c0));
+            const __m256i x1 = _mm256_loadu_si256((const __m256i *) (xq + 32 * c1));
+            const __m256i x2 = _mm256_loadu_si256((const __m256i *) (xq + 32 * c2));
+            const __m256i x3 = _mm256_loadu_si256((const __m256i *) (xq + 32 * c3));
+            const __m512i x02 = _mm512_inserti64x4(_mm512_castsi256_si512(x0), x2, 1);
+            const __m512i x13 = _mm512_inserti64x4(_mm512_castsi256_si512(x1), x3, 1);
+            const __m512i d02 = _mm512_dpbusd_epi32(zero, lo, x02);
+            const __m512i d13 = _mm512_dpbusd_epi32(zero, hi, x13);
+            const uint8_t * sm = a + 16 * b + 4 * g0;
+            const __m512 s02 = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(d * (float) sm[0] * xd[c0])),
+                                                  _mm256_set1_ps(d * (float) sm[4] * xd[c2]), 1);
+            const __m512 s13 = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(d * (float) sm[2] * xd[c1])),
+                                                  _mm256_set1_ps(d * (float) sm[6] * xd[c3]), 1);
+            acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d02), s02, acc);
+            acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d13), s13, acc);
+            msum += dmin * ((float) sm[1] * xs[c0] + (float) sm[3] * xs[c1] + (float) sm[5] * xs[c2] + (float) sm[7] * xs[c3]);
+        }
+    }
+    return hsum512(acc) - msum;
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vnni")))
+float dot_q5kr_avx512(const W & w, size_t row, int cols, const int8_t * xq, const float * xd, const float * xs) {
+    const uint8_t * v = w.p + row * w.row_bytes;
+    const uint8_t * a = w.aux + row * w.aux_row_bytes;
+    const uint8_t * a2 = w.aux2 + row * w.aux2_row_bytes;
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 acc = _mm512_setzero_ps();
+    float msum = 0.0f;
+    for (int b = 0; b < cols / 256; ++b) {
+        const float d = h2f(a2 + 4 * b), dmin = h2f(a2 + 4 * b + 2);
+        for (int p = 0; p < 4; ++p) {
+            const int ib0 = 8 * b + 2 * p, ib1 = ib0 + 1;
+            const __m128i r0 = _mm_loadu_si128((const __m128i *) (v + 16 * ib0));
+            const __m128i r1 = _mm_loadu_si128((const __m128i *) (v + 16 * ib1));
+            const __m256i q4_0 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r0, 4), m4), _mm_and_si128(r0, m4));
+            const __m256i q4_1 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(r1, 4), m4), _mm_and_si128(r1, m4));
+            const __m512i q4 = _mm512_inserti64x4(_mm512_castsi256_si512(q4_0), q4_1, 1);
+            uint32_t qh0, qh1;
+            std::memcpy(&qh0, a + 8 * ib0, 4);
+            std::memcpy(&qh1, a + 8 * ib1, 4);
+            const __mmask64 km = (__mmask64) ((uint64_t) qh0 | ((uint64_t) qh1 << 32));
+            const __m512i q5 = _mm512_or_si512(q4, _mm512_maskz_set1_epi8(km, 16));
+            const __m512i xv = _mm512_loadu_si512((const void *) (xq + 32 * ib0));
+            const __m512i dp = _mm512_dpbusd_epi32(zero, q5, xv);
+            const __m512 sc = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(d * (float) a[8 * ib0 + 4] * xd[ib0])),
+                                                 _mm256_set1_ps(d * (float) a[8 * ib1 + 4] * xd[ib1]), 1);
+            acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), sc, acc);
+            msum += dmin * ((float) a[8 * ib0 + 5] * xs[ib0] + (float) a[8 * ib1 + 5] * xs[ib1]);
+        }
+    }
+    return hsum512(acc) - msum;
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vnni")))
+float dot_q6kr_avx512(const W & w, size_t row, int cols, const int8_t * xq, const float * xd, const float *) {
+    const uint8_t * v = w.p + row * w.row_bytes;
+    const int8_t * a = (const int8_t *) (w.aux + row * w.aux_row_bytes);
+    const uint8_t * a2 = w.aux2 + row * w.aux2_row_bytes;
+    const __m512i zero = _mm512_setzero_si512();
+    __m512 acc = _mm512_setzero_ps();
+    for (int b = 0; b < cols / 256; ++b) {
+        const float d = h2f(a2 + 2 * b);
+        for (int p = 0; p < 4; ++p) {
+            const int ib0 = 8 * b + 2 * p, ib1 = ib0 + 1;
+            const __m512i wv = _mm512_loadu_si512((const void *) (v + 32 * ib0));
+            const __m512i xv = _mm512_loadu_si512((const void *) (xq + 32 * ib0));
+            const __mmask64 neg = _mm512_cmplt_epi8_mask(wv, zero);
+            const __m512i wu = _mm512_abs_epi8(wv);
+            const __m512i xs_adj = _mm512_mask_sub_epi8(xv, neg, zero, xv);
+            const __m512i dp = _mm512_dpbusd_epi32(zero, wu, xs_adj);
+            const __m128 sc0 = _mm_set1_ps(d * (float) a[2 * ib0] * xd[ib0]);
+            const __m128 sc1 = _mm_set1_ps(d * (float) a[2 * ib0 + 1] * xd[ib0]);
+            const __m128 sc2 = _mm_set1_ps(d * (float) a[2 * ib1] * xd[ib1]);
+            const __m128 sc3 = _mm_set1_ps(d * (float) a[2 * ib1 + 1] * xd[ib1]);
+            const __m512 sc = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set_m128(sc1, sc0)),
+                                                 _mm256_set_m128(sc3, sc2), 1);
+            acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), sc, acc);
+        }
+    }
+    return hsum512(acc);
+}
+
 using DotSumFn = float (*)(const W &, size_t, int, const int8_t *, const float *, const float *);
-DotSumFn pick_swiglu(uint32_t ktype, bool avx2) {
+DotSumFn pick_swiglu(uint32_t ktype, bool avx2, bool avx512_vnni) {
+    if (avx512_vnni) {
+        if (ktype == q::Q4_KR) return dot_q4kr_avx512;
+        if (ktype == q::Q5_KR) return dot_q5kr_avx512;
+        if (ktype == q::Q6_KR) return dot_q6kr_avx512;
+    }
     if (ktype == q::Q4_KR) return avx2 ? dot_q4kr_avx2 : dot_q4kr_scalar;
     if (ktype == q::Q5_KR) return avx2 ? dot_q5kr_avx2 : dot_q5kr_scalar;
     if (ktype == q::Q6_KR) return avx2 ? dot_q6kr_avx2 : dot_q6kr_scalar;
@@ -322,6 +433,10 @@ bool CpuExperts::supports_swiglu(uint32_t ktype) {
 
 CpuExperts::CpuExperts(int threads) {
     avx2_ = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    avx512_vnni_ = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                   __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl") &&
+                   __builtin_cpu_supports("avx512vnni");
+    if (const char * e = getenv("ARCANE_CPU_AVX512"); e && atoi(e) == 0) avx512_vnni_ = false;
     if (threads <= 0) {
         if (const char * e = getenv("ARCANGEL_CPU_THREADS")) threads = atoi(e);
         if (threads <= 0) threads = std::max(1u, std::thread::hardware_concurrency() / 2);  // physical cores
@@ -408,24 +523,37 @@ void CpuExperts::run(const W & gu, const float * gscale, const W & dn, const flo
 
 void CpuExperts::run_swiglu(const W & gu, const W & dn, const float * x, const int32_t * ids, const float * wts,
                             int nu, int nff, int D, float * y) {
-    const DotSumFn gdot = pick_swiglu(gu.ktype, avx2_), ddot = pick_swiglu(dn.ktype, avx2_);
+    const DotSumFn gdot = pick_swiglu(gu.ktype, avx2_, avx512_vnni_);
+    const DotSumFn ddot = pick_swiglu(dn.ktype, avx2_, avx512_vnni_);
     const int gcols = (int) gu.ne[0], rows_e = (int) gu.ne[1], dcols = (int) dn.ne[0];
     xq_.resize(gcols);
     xd_.resize(gcols / 32);
     xs_.resize(gcols / 32);
     quantize_with_sum(x, gcols, xq_.data(), xd_.data(), xs_.data());
     act_.resize((size_t) nu * nff);
+    // Stream contiguous gate rows then contiguous up rows per chunk (avoids 720 KB stride thrashing)
     parallel(nu * nff, [&](int b, int e) {
-        for (int r = b; r < e; ++r) {
-            const int k = r / nff, i = r % nff, ex = ids[k];
+        int r = b;
+        while (r < e) {
+            const int k = r / nff;
+            const int ex = ids[k];
+            const int seg_end = std::min(e, (k + 1) * nff);
             if (ex < 0) {
-                act_[r] = 0.0f;
+                for (int j = r; j < seg_end; ++j) act_[j] = 0.0f;
+                r = seg_end;
                 continue;
             }
             const size_t r0 = (size_t) ex * rows_e;
-            const float gg = gdot(gu, r0 + i, gcols, xq_.data(), xd_.data(), xs_.data());
-            const float uu = gdot(gu, r0 + nff + i, gcols, xq_.data(), xd_.data(), xs_.data());
-            act_[r] = (gg * sigmoid(gg)) * uu;
+            for (int j = r; j < seg_end; ++j) {
+                const int i = j - k * nff;
+                const float gg = gdot(gu, r0 + i, gcols, xq_.data(), xd_.data(), xs_.data());
+                act_[j] = gg * sigmoid(gg);
+            }
+            for (int j = r; j < seg_end; ++j) {
+                const int i = j - k * nff;
+                act_[j] *= gdot(gu, r0 + nff + i, gcols, xq_.data(), xd_.data(), xs_.data());
+            }
+            r = seg_end;
         }
     });
     aq_.resize((size_t) nu * dcols);
@@ -434,16 +562,18 @@ void CpuExperts::run_swiglu(const W & gu, const W & dn, const float * x, const i
     for (int k = 0; k < nu; ++k)
         quantize_with_sum(act_.data() + (size_t) k * nff, dcols, aq_.data() + (size_t) k * dcols,
                           ad_.data() + (size_t) k * dcols / 32, as_.data() + (size_t) k * dcols / 32);
+    // Stream one expert contiguously across [b, e) before moving to next expert (100% L1/L2 prefetch friendly!)
     parallel(D, [&](int b, int e) {
-        for (int i = b; i < e; ++i) {
-            float acc = 0.0f;
-            for (int k = 0; k < nu; ++k) {
-                const int ex = ids[k];
-                if (ex < 0) continue;
-                acc += ddot(dn, (size_t) ex * D + i, dcols, aq_.data() + (size_t) k * dcols,
-                            ad_.data() + (size_t) k * dcols / 32, as_.data() + (size_t) k * dcols / 32) * wts[k];
-            }
-            y[i] = acc;
+        for (int i = b; i < e; ++i) y[i] = 0.0f;
+        for (int k = 0; k < nu; ++k) {
+            const int ex = ids[k];
+            if (ex < 0) continue;
+            const float w = wts[k];
+            const int8_t * aq = aq_.data() + (size_t) k * dcols;
+            const float * ad = ad_.data() + (size_t) k * dcols / 32;
+            const float * as = as_.data() + (size_t) k * dcols / 32;
+            const size_t base = (size_t) ex * D;
+            for (int i = b; i < e; ++i) y[i] += ddot(dn, base + i, dcols, aq, ad, as) * w;
         }
     });
 }

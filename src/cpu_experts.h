@@ -33,6 +33,7 @@ public:
                     int n_used, int n_ff, int D, float * y);
 
     int threads() const { return (int) workers_.size() + 1; }
+    void parallel_run(int n, const std::function<void(int, int)> & fn) { parallel(n, fn); }
 
 private:
     void parallel(int n, const std::function<void(int, int)> & fn);  // fn(begin, end) over [0, n) in chunks
@@ -45,6 +46,7 @@ private:
     std::atomic<uint32_t> gen_{0};
     std::atomic<bool> stop_{false};
     bool avx2_ = false;
+    bool avx512_vnni_ = false;
     std::vector<int8_t> xq_, aq_;
     std::vector<float> xd_, xs_, ad_, as_, act_;
 };
