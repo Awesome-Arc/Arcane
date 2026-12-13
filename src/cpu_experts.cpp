@@ -435,7 +435,37 @@ struct alignas(64) BlockQ8K {
     int16_t bsums[16];
 };
 
-void quantize_q8_K(const float * x, int n, BlockQ8K * out) {
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl")))
+void quantize_q8_K_avx512(const float * x, int n, BlockQ8K * out) {
+    const int nb = n / 256;
+    const __m512 vabs = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+    const __m512i vmin = _mm512_set1_epi32(-127);
+    const __m512i vmax = _mm512_set1_epi32(127);
+    for (int b = 0; b < nb; ++b) {
+        const float * xb = x + 256 * b;
+        __m512 m0 = _mm512_setzero_ps(), m1 = _mm512_setzero_ps();
+        for (int j = 0; j < 16; j += 2) {
+            m0 = _mm512_max_ps(m0, _mm512_and_ps(_mm512_loadu_ps(xb + 16 * j), vabs));
+            m1 = _mm512_max_ps(m1, _mm512_and_ps(_mm512_loadu_ps(xb + 16 * (j + 1)), vabs));
+        }
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(m0, m1));
+        const float d = amax / 127.0f;
+        const float iscale = d > 0.0f ? (127.0f / amax) : 0.0f;
+        out[b].d = d;
+        const __m512 vs = _mm512_set1_ps(iscale);
+        for (int j = 0; j < 16; ++j) {
+            const __m512i qi = _mm512_min_epi32(vmax, _mm512_max_epi32(vmin, _mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(xb + 16 * j), vs))));
+            out[b].bsums[j] = (int16_t) _mm512_reduce_add_epi32(qi);
+            _mm_storeu_si128((__m128i *) (out[b].qs + 16 * j), _mm512_cvtepi32_epi8(qi));
+        }
+    }
+}
+
+void quantize_q8_K(const float * x, int n, BlockQ8K * out, bool avx512) {
+    if (avx512) {
+        quantize_q8_K_avx512(x, n, out);
+        return;
+    }
     const int nb = n / 256;
     for (int b = 0; b < nb; ++b) {
         const float * xb = x + 256 * b;
@@ -902,10 +932,10 @@ void CpuExperts::worker() {
     }
 }
 
-void CpuExperts::parallel(int n, const std::function<void(int, int)> & fn) {
+void CpuExperts::parallel(int n, const std::function<void(int, int)> & fn, int chunk) {
     job_ = fn;
     job_n_ = n;
-    job_chunk_ = std::max(1, n / (threads() * 8));
+    job_chunk_ = chunk > 0 ? chunk : std::max(1, n / (threads() * 8));
     next_ = 0;
     done_ = 0;
     gen_.fetch_add(1, std::memory_order_release);
@@ -963,15 +993,16 @@ void CpuExperts::run_swiglu(const W & gu, const W & dn, const float * x, const i
         const int gnb = gcols / 256, dnb = dcols / 256;
         xk_buf_.resize((size_t) gnb * sizeof(BlockQ8K));
         BlockQ8K * xk = reinterpret_cast<BlockQ8K *>(xk_buf_.data());
-        quantize_q8_K(x, gcols, xk);
+        quantize_q8_K(x, gcols, xk, avx512_vnni_);
         act_.resize((size_t) nu * nff);
 
+        const int gu_chunk = std::max(32, (nu * nff) / (threads() * 4));
         if (avx512_vnni_) {
             parallel(nu * nff, [&](int b, int e) {
                 if (gu.ktype == q::Q4_K) gate_up_range_q8k_avx512<q::Q4_K>(gu.p, gu.row_bytes, gnb, rows_e, nff, ids, xk, act_.data(), b, e);
                 else if (gu.ktype == q::Q5_K) gate_up_range_q8k_avx512<q::Q5_K>(gu.p, gu.row_bytes, gnb, rows_e, nff, ids, xk, act_.data(), b, e);
                 else gate_up_range_q8k_avx512<q::Q6_K>(gu.p, gu.row_bytes, gnb, rows_e, nff, ids, xk, act_.data(), b, e);
-            });
+            }, gu_chunk);
         } else {
             const DotQ8KFn gdot = pick_q8k_fallback(gu.ktype, avx2_);
             parallel(nu * nff, [&](int b, int e) {
@@ -993,19 +1024,20 @@ void CpuExperts::run_swiglu(const W & gu, const W & dn, const float * x, const i
                     }
                     r = seg_end;
                 }
-            });
+            }, gu_chunk);
         }
 
         ak_buf_.resize((size_t) nu * dnb * sizeof(BlockQ8K));
         BlockQ8K * ak = reinterpret_cast<BlockQ8K *>(ak_buf_.data());
-        for (int k = 0; k < nu; ++k) quantize_q8_K(act_.data() + (size_t) k * nff, dcols, ak + (size_t) k * dnb);
+        for (int k = 0; k < nu; ++k) quantize_q8_K(act_.data() + (size_t) k * nff, dcols, ak + (size_t) k * dnb, avx512_vnni_);
 
+        const int dn_chunk = std::max(32, D / (threads() * 2));
         if (avx512_vnni_) {
             parallel(D, [&](int b, int e) {
                 if (dn.ktype == q::Q4_K) down_range_q8k_avx512<q::Q4_K>(dn.p, dn.row_bytes, dnb, nu, D, ids, wts, ak, y, b, e);
                 else if (dn.ktype == q::Q5_K) down_range_q8k_avx512<q::Q5_K>(dn.p, dn.row_bytes, dnb, nu, D, ids, wts, ak, y, b, e);
                 else down_range_q8k_avx512<q::Q6_K>(dn.p, dn.row_bytes, dnb, nu, D, ids, wts, ak, y, b, e);
-            });
+            }, dn_chunk);
         } else {
             const DotQ8KFn ddot = pick_q8k_fallback(dn.ktype, avx2_);
             parallel(D, [&](int b, int e) {
@@ -1018,7 +1050,7 @@ void CpuExperts::run_swiglu(const W & gu, const W & dn, const float * x, const i
                     const size_t base = (size_t) ex * D;
                     for (int i = b; i < e; ++i) y[i] += ddot(dn.p + (base + i) * dn.row_bytes, dnb, akk) * w;
                 }
-            });
+            }, dn_chunk);
         }
         return;
     }

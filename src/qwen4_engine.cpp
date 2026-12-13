@@ -1962,8 +1962,15 @@ void Qwen4Engine::run_ple(int il, int ntok, float * res_hc) {
     const auto & L = model_->layers[il];
     const int emb_dim = hp_.ple_n_heads * hp_.ple_head_dim;
     float * target = res_hc ? res_hc : d_res_hc_;
-    run_matvec_or_gemm(L.ple_key, d_ple_emb_, emb_dim, d_ple_key_, hp_.hc_dim(), ntok);
-    run_matvec_or_gemm(L.ple_value, d_ple_emb_, emb_dim, d_ple_val_, hp_.n_embd, ntok);
+    if (ntok == 1 && L.ple_key.ktype == L.ple_value.ktype) {
+        dispatch_q4_mm(L.ple_key.ktype, [&](auto tag) {
+            k_q4_mv2<tag.value>(q_, wref(L.ple_key), hp_.hc_dim(), d_ple_key_,
+                                wref(L.ple_value), hp_.n_embd, d_ple_val_, emb_dim, d_ple_emb_);
+        });
+    } else {
+        run_matvec_or_gemm(L.ple_key, d_ple_emb_, emb_dim, d_ple_key_, hp_.hc_dim(), ntok);
+        run_matvec_or_gemm(L.ple_value, d_ple_emb_, emb_dim, d_ple_val_, hp_.n_embd, ntok);
+    }
     k_q4_ple_gate_norm(q_, d_ple_key_, target, d_ple_val_,
                        (const float *) L.ple_norm_key.p, (const float *) L.ple_norm_query.p,
                        (const float *) L.ple_norm_conv.p, d_ple_gated_, d_ple_normed_,
@@ -2114,12 +2121,13 @@ void Qwen4Engine::run_moe(int il, int ntok, const float * cur_in, float * out_bu
                 k_q4_moe_down_sum<tag.value>(q_, wref(L.down), nff, D, d_moe_act_f_, d_exp_ids_, d_exp_wts_, n_used, y_out);
             });
         } else {
-            // Pull x, ids, wts into pinned host memory first, then overlap fused GPU shexp with CPU run_swiglu()!
+            // Pull x, ids, wts into pinned host memory, immediately enqueue fused GPU shexp (zero GPU bubble!),
+            // then wait ONLY on ev_d2h while GPU computes shexp in parallel with CPU run_swiglu()!
             q_.memcpy(h_moe_x_, x_cur, (size_t) D * sizeof(float));
             q_.memcpy(h_moe_ids_, d_exp_ids_, (size_t) n_used * sizeof(int32_t));
-            q_.memcpy(h_moe_wts_, d_exp_wts_, (size_t) n_used * sizeof(float));
-            q_.wait();
+            sycl::event ev_d2h = q_.memcpy(h_moe_wts_, d_exp_wts_, (size_t) n_used * sizeof(float));
             launch_shexp_1tok();
+            ev_d2h.wait();
             cpu_experts_.run_swiglu(L.gate_up, L.down, h_moe_x_, h_moe_ids_, h_moe_wts_, n_used, nff, D, h_moe_y_);
             q_.memcpy(y_out, h_moe_y_, (size_t) D * sizeof(float));
         }

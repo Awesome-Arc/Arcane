@@ -36,7 +36,7 @@ public:
     void parallel_run(int n, const std::function<void(int, int)> & fn) { parallel(n, fn); }
 
 private:
-    void parallel(int n, const std::function<void(int, int)> & fn);  // fn(begin, end) over [0, n) in chunks
+    void parallel(int n, const std::function<void(int, int)> & fn, int chunk = 0);  // fn(begin, end) over [0, n) in chunks
     void worker();
 
     std::vector<std::thread> workers_;
