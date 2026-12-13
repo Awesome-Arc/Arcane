@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "bcs_queue.h"
 #include "cpu_experts.h"
 #include "engine_base.h"
 #include "qwen4_model.h"
@@ -169,8 +170,10 @@ private:
     float * d_shexp_g_ = nullptr;     // [TB, n_ff_shexp]
     float * d_shexp_u_ = nullptr;     // [TB, n_ff_shexp]
     float * d_shexp_out_ = nullptr;   // [TB, D]
-    uint8_t * d_moe_stage_ = nullptr; // staging buffer for offloaded prefill slices
+    uint8_t * d_moe_stage_[2] = {nullptr, nullptr};  // double-buffered GPU staging for offloaded prefill slices
+    uint8_t * h_moe_stage_[2] = {nullptr, nullptr};  // small pinned host bounce buffers (<= 80 MiB total) for peak BCS DMA
     size_t moe_stage_bytes_ = 0;
+    std::unique_ptr<BcsQueue> bcs_;
 
     // Final head & sampling
     float * d_logits_ = nullptr;      // [n_vocab]
