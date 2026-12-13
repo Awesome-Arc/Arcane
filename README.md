@@ -8,11 +8,9 @@ and other coding agents can use it directly.
 Two model families are supported:
 
 - **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** — the model it was originally written
-  for. On an Arc B580: 100+ tok/s on coding tasks and ~140 when rewriting files, still 52 tok/s with 90k tokens of
-  context, and prompts read at 700-980 tok/s. That is about three times llama.cpp's generation speed on the same
-  card, four times at 30k, and four times its prompt speed.
+  for (96k+ context on a 12 GB B580 via full-VRAM or expert-offload setups).
 - **Qwen4-35B-A3B** (UD-Q4_K_XL GGUF) — MoE support with GPU-resident experts, integrated dense/expert kernels and
-  GPU sampling, ~36 tok/s decode on a B580-class card at 128k context.
+  GPU sampling; measured at ~636 tok/s prompt reading and ~37 tok/s decode at 128k context on a B580.
 
 Also shared: speculative decoding with three drafters (copy drafting, DSpark, DFlash2), 4/8-bit K/V caches, expert
 offloading, and a server that logs live prefill/decode rates per request plus llama.cpp-style timing totals.
@@ -127,49 +125,25 @@ them, please report how it went.
 
 ## Performance
 
-### Arc B580 (12 GB), full VRAM
+Measured on the one machine this engine has been physically run on: an **Arc B580 (12 GB)** desktop,
+through the OpenAI-compatible server at temperature 0.6. Numbers are from the server's own timing logs.
 
-UD-Q2_K_XL, 96k context, 4-bit K/V cache, the default setup (with speculative decoding). Measured 2026-11-29
-through the server at temperature 1; llama.cpp (Vulkan, with its DSpark draft model) on the same card with the
-same model.
+### Qwen4-35B-A3B (UD-Q4_K_XL)
 
-| Generation | Arcane | llama.cpp |
-|---|---|---|
-| coding requests, short context | **103 tok/s** (~140 when rewriting files) | 33-38 tok/s |
-| new code with 4k of context | **75** | |
-| at 12k | **74** | 17-21 (a real opencode session) |
-| at 30k | **71** | ~18 |
-| at 90k | **52** | does not fit |
+131,072 context, 4-bit K/V cache, prompt chunk 256; 14 of 40 MoE layers on GPU (9.38 GiB VRAM), the
+rest of the experts on host RAM with PLE on NVMe.
 
-| Prompt reading | Arcane | llama.cpp |
-|---|---|---|
-| 4k tokens | **984 tok/s** | ~225 tok/s |
-| 16k | **943** | |
-| 32k | **883** | |
-| 90k | **705** (131 s) | does not fit |
+| | Measured |
+|---|---|
+| Cold prompt reading, 11,299 tokens | **635.7 tok/s** (17.8 s to first token) |
+| Generation, 16,384-token runs | **36.7-37.2 tok/s** (27.3 ms per token), 3 runs |
+| Generation, short prompts | **~40 tok/s** |
 
-**Speculative decoding** (on by default in the full-VRAM setups) guesses several tokens ahead and checks them in
-one batch: the output is the same, only faster. Copy drafting repeats text from the conversation (file rewrites,
-quoted code in edits), and the [DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) draft model, a
-small drafter trained for Inkling 2 Mini, guesses new text; a draft is only checked as far as its own confidence
-says will pay, so the gain is largest on short contexts and edits, and smaller deep in a long one. DFlash2 takes
-0.3 GB of VRAM (a 1 GB download); `ARCANGEL_DFLASH2=off` or `install.sh --no-dflash2` leaves it out. All
-measurements, with and without each part: [PERF.md](PERF.md#where-things-stand-2026-11-29-arc-b580).
+### Inkling 2 Mini (UD-Q4_K_XL, offload)
 
-### Arc B580, offload
-
-UD-Q4_K_XL, 96k context, 4-bit cache, Ryzen 5 5600X with 32 GB of DDR4.
-
-| | Offload (Q4_K_XL) | Full VRAM (Q2_K_XL), default, for comparison |
-|---|---|---|
-| Generation, short context | 44 tok/s | 79 tok/s |
-| Generation at 30k | 41 tok/s | 63 tok/s |
-| Prompt reading, 4k / 16k | 609 / 590 tok/s | 984 / 943 tok/s |
-| Weights on the GPU / in RAM | 8.1 / 8.3 GiB | 8.5 / 0 GiB |
-
-The CPU half reads the offloaded experts at what dual-channel DDR4 delivers (~37 GB/s); faster RAM (DDR5)
-speeds it up directly. On replayed real opencode traffic generation is a few tok/s lower than in the
-benchmark, because the cache of frequently used experts hits less often.
+The engine loads and serves (131,072 context, 4-bit K/V cache, 12 layers' experts on the CPU with a
+hot-expert cache), but we have not yet run a measured workload with it on this machine — no confirmed
+numbers to publish yet.
 
 ### Accuracy
 
