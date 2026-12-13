@@ -34,6 +34,18 @@ template <class F> void dispatch_q4_mm(uint32_t t, F && f) {
     }
 }
 
+template <class F> void dispatch_q4_moe_prefill(uint32_t t, F && f) {
+    switch (t) {
+        case q::Q4_KR: f(TypeTag<q::Q4_KR>{}); return;
+        case q::Q5_KR: f(TypeTag<q::Q5_KR>{}); return;
+        case q::Q6_KR: f(TypeTag<q::Q6_KR>{}); return;
+        case q::Q4_K:  f(TypeTag<q::Q4_K>{});  return;
+        case q::Q5_K:  f(TypeTag<q::Q5_K>{});  return;
+        case q::Q6_K:  f(TypeTag<q::Q6_K>{});  return;
+        default: dispatch_q4_mm(t, std::forward<F>(f)); return;
+    }
+}
+
 template <class F> void dispatch_q4_embed(uint32_t t, F && f) {
     switch (t) {
         case q::F32:    f(TypeTag<q::F32>{});    return;
@@ -1835,12 +1847,12 @@ void Qwen4Engine::run_moe(int il, int ntok, const float * cur_in, float * out_bu
                 const WRef w_gu = stage_slice(L.gate_up, e0, cnt, off);
                 const WRef w_dn = stage_slice(L.down, e0, cnt, off);
                 const int slice_max_tiles = std::min(max_tiles, n_pairs / QGT + cnt + 2);
-                dispatch_q4_mm(L.gate_up.ktype, [&](auto tag) {
+                dispatch_q4_moe_prefill(L.gate_up.ktype, [&](auto tag) {
                     k_q4_gxmm<tag.value, QGX_SWIGLU, float>(q_, w_gu, D, 2 * nff, x_cur, D, n_used,
                                                             d_pairs_, d_tiles_, slice_max_tiles, nullptr,
                                                             nullptr, 0, d_moe_act_h_, nff, n_used, d_tile_off_, e0, e1);
                 });
-                dispatch_q4_mm(L.down.ktype, [&](auto tag) {
+                dispatch_q4_moe_prefill(L.down.ktype, [&](auto tag) {
                     k_q4_gxmm<tag.value, QGX_ADD, sycl::half>(q_, w_dn, nff, D, d_moe_act_h_, nff, 1,
                                                               d_pairs_, d_tiles_, slice_max_tiles, d_exp_wts_,
                                                               y_out, D, nullptr, nff, n_used, d_tile_off_, e0, e1);

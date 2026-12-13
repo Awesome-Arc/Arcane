@@ -45,8 +45,10 @@ private:
     std::atomic<uint32_t> gen_{0};
     std::atomic<bool> stop_{false};
     bool avx2_ = false;
+    bool avx512_vnni_ = false;
     std::vector<int8_t> xq_, aq_;
     std::vector<float> xd_, xs_, ad_, as_, act_;
+    std::vector<uint8_t> xk_buf_, ak_buf_;  // BlockQ8K buffers for raw K-quant SwiGLU experts
 };
 
 }  // namespace ink

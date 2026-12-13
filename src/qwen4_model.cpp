@@ -8,6 +8,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 
 namespace ink {
 
@@ -32,6 +35,18 @@ float get_f(const GgufFile & f, const std::string & k, float def = 0.0f, bool re
 }
 
 void * alloc_aligned_host(size_t bytes) {
+#ifdef __linux__
+    static const bool use_thp = !(std::getenv("ARCANE_THP") && std::atoi(std::getenv("ARCANE_THP")) == 0);
+    if (use_thp && bytes >= (2ULL << 20)) {
+        const size_t align = (2ULL << 20);
+        const size_t sz = (bytes + align - 1) & ~(align - 1);
+        void * p = nullptr;
+        if (posix_memalign(&p, align, sz) == 0 && p) {
+            madvise(p, sz, MADV_HUGEPAGE);
+            return p;
+        }
+    }
+#endif
     const size_t sz = (bytes + 63) & ~size_t(63);
     void * p = std::aligned_alloc(64, std::max<size_t>(64, sz));
     if (!p) throw std::runtime_error("qwen4: host aligned_alloc failed (" + std::to_string(bytes) + " bytes)");
@@ -242,8 +257,10 @@ W load_merged_gate_up(sycl::queue & q, const GgufFile & f, int il, bool host_pag
                       std::vector<void *> & dev_allocs, std::vector<void *> & host_allocs,
                       uint64_t & gpu_bytes, uint64_t & host_bytes) {
     const std::string p = "blk." + std::to_string(il) + ".";
-    if (f.tensor(p + "ffn_gate_up_exps.weight")) {
-        return load_one(q, f, p + "ffn_gate_up_exps.weight", true, true, host_pageable, false,
+    const bool keep_raw = host_pageable;
+    if (const GgufTensor * tgu = f.tensor(p + "ffn_gate_up_exps.weight")) {
+        const bool is_k = (tgu->type == q::Q4_K || tgu->type == q::Q5_K || tgu->type == q::Q6_K);
+        return load_one(q, f, p + "ffn_gate_up_exps.weight", true, !(keep_raw && is_k), host_pageable, false,
                         dev_allocs, host_allocs, gpu_bytes, host_bytes);
     }
     const GgufTensor * tg = f.tensor(p + "ffn_gate_exps.weight");
@@ -256,7 +273,9 @@ W load_merged_gate_up(sycl::queue & q, const GgufFile & f, int il, bool host_pag
     const int64_t rows = 2 * nff * ne;
     const q::BlockShape bs = q::shape(tg->type);
     const size_t raw_rb = (size_t) (cols / bs.elems) * bs.bytes;
-    const PackedBuf pb = plan_repack(tg->type, cols, rows);
+    const bool raw_k = keep_raw && (tg->type == q::Q4_K || tg->type == q::Q5_K || tg->type == q::Q6_K);
+    const PackedBuf pb = raw_k ? PackedBuf{tg->type, raw_rb, 0, 0, (size_t) rows * raw_rb, 0, 0}
+                               : plan_repack(tg->type, cols, rows);
     const size_t total = pb.total();
 
     uint8_t * dst = nullptr;
@@ -271,28 +290,38 @@ W load_merged_gate_up(sycl::queue & q, const GgufFile & f, int il, bool host_pag
         gpu_bytes += total;
     }
 
-    std::vector<uint8_t> staging;
-    uint8_t * out = host_pageable ? dst : (staging.resize(total), staging.data());
-    uint8_t * vp = out;
-    uint8_t * ap = pb.ab ? out + pb.vb : nullptr;
-    uint8_t * a2p = pb.a2b ? out + pb.vb + pb.ab : nullptr;
-
-    for (int64_t e = 0; e < ne; ++e) {
-        for (int64_t r = 0; r < nff; ++r) {
-            const size_t dst_g = (size_t) e * (2 * nff) + r;
-            const size_t src_r = (size_t) e * nff + r;
-            repack_row(tg->type, cols, tg->data + src_r * raw_rb,
-                       vp + dst_g * pb.vrow,
-                       ap ? ap + dst_g * pb.arow : nullptr,
-                       a2p ? a2p + dst_g * pb.a2row : nullptr);
-            const size_t dst_u = (size_t) e * (2 * nff) + nff + r;
-            repack_row(tu->type, cols, tu->data + src_r * raw_rb,
-                       vp + dst_u * pb.vrow,
-                       ap ? ap + dst_u * pb.arow : nullptr,
-                       a2p ? a2p + dst_u * pb.a2row : nullptr);
+    if (raw_k) {
+        // Zero-repack compact host layout: per expert [gate rows 0..nff-1 ; up rows 0..nff-1] in raw GGUF blocks!
+        const size_t exp_half = (size_t) nff * raw_rb;
+        for (int64_t e = 0; e < ne; ++e) {
+            uint8_t * edst = dst + (size_t) e * 2 * exp_half;
+            std::memcpy(edst, tg->data + (size_t) e * exp_half, exp_half);
+            std::memcpy(edst + exp_half, tu->data + (size_t) e * exp_half, exp_half);
         }
+    } else {
+        std::vector<uint8_t> staging;
+        uint8_t * out = host_pageable ? dst : (staging.resize(total), staging.data());
+        uint8_t * vp = out;
+        uint8_t * ap = pb.ab ? out + pb.vb : nullptr;
+        uint8_t * a2p = pb.a2b ? out + pb.vb + pb.ab : nullptr;
+
+        for (int64_t e = 0; e < ne; ++e) {
+            for (int64_t r = 0; r < nff; ++r) {
+                const size_t dst_g = (size_t) e * (2 * nff) + r;
+                const size_t src_r = (size_t) e * nff + r;
+                repack_row(tg->type, cols, tg->data + src_r * raw_rb,
+                           vp + dst_g * pb.vrow,
+                           ap ? ap + dst_g * pb.arow : nullptr,
+                           a2p ? a2p + dst_g * pb.a2row : nullptr);
+                const size_t dst_u = (size_t) e * (2 * nff) + nff + r;
+                repack_row(tu->type, cols, tu->data + src_r * raw_rb,
+                           vp + dst_u * pb.vrow,
+                           ap ? ap + dst_u * pb.arow : nullptr,
+                           a2p ? a2p + dst_u * pb.a2row : nullptr);
+            }
+        }
+        if (!host_pageable) q.memcpy(dst, out, total).wait();
     }
-    if (!host_pageable) q.memcpy(dst, out, total).wait();
     f.release(tg->data, tg->n_bytes);
     f.release(tu->data, tu->n_bytes);
 
@@ -539,7 +568,9 @@ Qwen4Model::Qwen4Model(sycl::queue & q, const GgufFile & f, int n_ctx, int kv_bi
         const std::string p = "blk." + std::to_string(il) + ".";
         const bool host_p = offloaded[il];
         layers[il].gate_up = load_merged_gate_up(q_, f, il, host_p, dev_allocs_, host_allocs_, gpu_weight_bytes, host_weight_bytes);
-        layers[il].down = load_one(q_, f, p + "ffn_down_exps.weight", true, true, host_p, false,
+        const GgufTensor * tdn = f.tensor(p + "ffn_down_exps.weight");
+        const bool raw_dn = host_p && tdn && (tdn->type == q::Q4_K || tdn->type == q::Q5_K || tdn->type == q::Q6_K);
+        layers[il].down = load_one(q_, f, p + "ffn_down_exps.weight", true, !raw_dn, host_p, false,
                                    dev_allocs_, host_allocs_, gpu_weight_bytes, host_weight_bytes);
     }
 
