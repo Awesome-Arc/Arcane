@@ -151,8 +151,8 @@ Every change is checked against llama.cpp's CPU output for the same model: the e
 token on every step tested, with a KL divergence of 0.001-0.002 using the 8-bit K/V cache and 0.006-0.016
 using the 4-bit one. With the 4-bit cache it finds facts hidden at 10%, 55% and 95% of a 90k-token prompt,
 and 4 of 4 facts in a 60k multi-fact test. Speculative decoding does not change the output distribution:
-HumanEval / HumanEval+ (EvalPlus, 164 tasks, greedy, reasoning effort low, B580 with Q2_K_XL) score 94.5% /
-90.2% with the default setup at 92 tok/s, and 93.3% / 89.6% with speculative decoding off at 67 tok/s.
+HumanEval / HumanEval+ (EvalPlus, 164 tasks, greedy, reasoning effort low, B580 with Q2_K_XL) score
+94.5% / 90.2% with the default setup, and 93.3% / 89.6% with speculative decoding off.
 
 How the speed was reached, including everything that was tried and did not work: [PERF.md](PERF.md).
 
