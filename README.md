@@ -107,9 +107,9 @@ Every card has two recipes ([cards.tsv](cards.tsv)), and the installer asks whic
 | Arc B570 | 10 GB | UD-IQ1_S, 32k, 4-bit | UD-Q4_K_XL, 32k, 4-bit | not yet |
 | **Arc B580** | 12 GB | UD-Q2_K_XL, 96k, 4-bit | UD-Q4_K_XL, 96k, 4-bit | **both** |
 | Arc Pro B50 | 16 GB | UD-Q2_K_XL, 256k, 8-bit | UD-Q4_K_XL, 256k, 8-bit | not yet |
-| **Arc Pro B60** | 24 GB | UD-Q4_K_XL, 256k, 8-bit | UD-Q4_K_XL, 1M, 4-bit | **both** (contributor) |
-| **Arc Pro B70** | 32 GB | UD-Q4_K_XL, 512k, 8-bit | UD-Q4_K_XL, 1M, 8-bit | **full VRAM** (contributor) |
-| **Arc 140V** (Lunar Lake iGPU) | 32 GB shared | UD-Q4_K_M, 32k, 8-bit | UD-Q2_K_XL, 96k, 4-bit (no offload: memory is shared) | **full VRAM** (contributor) |
+| Arc Pro B60 | 24 GB | UD-Q4_K_XL, 256k, 8-bit | UD-Q4_K_XL, 1M, 4-bit | untested |
+| Arc Pro B70 | 32 GB | UD-Q4_K_XL, 512k, 8-bit | UD-Q4_K_XL, 1M, 8-bit | untested |
+| Arc 140V (Lunar Lake iGPU) | 32 GB shared | UD-Q4_K_M, 32k, 8-bit | UD-Q2_K_XL, 96k, 4-bit (no offload: memory is shared) | untested |
 
 The untested recipes were sized from each card's memory. If one does not fit, for example because your
 desktop uses more VRAM, re-run the installer with a smaller `--ctx` or with `--kv-bits 4`. If you run one of
@@ -170,45 +170,6 @@ UD-Q4_K_XL, 96k context, 4-bit cache, Ryzen 5 5600X with 32 GB of DDR4.
 The CPU half reads the offloaded experts at what dual-channel DDR4 delivers (~37 GB/s); faster RAM (DDR5)
 speeds it up directly. On replayed real opencode traffic generation is a few tok/s lower than in the
 benchmark, because the cache of frequently used experts hits less often.
-
-### Arc Pro B60 (24 GB)
-
-Reported by [@marcellbaan](https://github.com/marcellbaan) (Debian 13, through the Docker image):
-
-| Recipe | Result |
-|---|---|
-| full VRAM: Q4_K_XL, 256k, 8-bit | 51 tok/s generation, 44 at 30k, 864 tok/s prompt at 4k; long-context recall tests pass |
-| offload: Q4_K_XL, 1M, 4-bit | 35 tok/s generation; a fact hidden in a 300k-token prompt found |
-
-### Arc Pro B70 (32 GB)
-
-Reported by [@iwillnotbecomeu](https://github.com/iwillnotbecomeu) (Ubuntu 26.04 VM with the card passed through,
-oneAPI 2026.2.1), full-VRAM recipe: UD-Q4_K_XL, 512k context, 8-bit cache, at commit 3b3b202 (before the
-latest kernel speed-ups):
-
-| | Result |
-|---|---|
-| Load / VRAM | 18.4 s / 25.9 GiB |
-| Short coding prompt | **64.9 tok/s** generation |
-| 72k-token prompt | **970 tok/s** prompt reading, **50.8 tok/s** generation |
-
-Prompts up to ~72k tokens were run; the 512k context loads but has not been filled.
-
-### Arc 140V (Lunar Lake)
-
-Reported by [@alpha2beta](https://github.com/alpha2beta) (Core Ultra 7 258V, 32 GB LPDDR5X-8533), UD-Q4_K_M,
-32k context:
-
-| | Arcane | llama.cpp (Vulkan + DSpark) |
-|---|---|---|
-| Generation, short context / at 16k | **21 / 18.5 tok/s** | ~12 tok/s |
-| Prompt reading, 2k | **226 tok/s** | 46-49 tok/s |
-| Code edit with DSpark (K=3) | **23.4 tok/s** (1.21x) | |
-| Refactor with copy drafting, 128k context | **29.6 tok/s** (98% of drafts accepted) | |
-| HumanEval (164 tasks) | 91.5% base / 88.4% plus | |
-
-On the slower integrated GPU the DSpark draft model pays off; on discrete cards copy drafting does.
-Details: [docs/arcangel_spec_decode.md](docs/arcangel_spec_decode.md).
 
 ### Accuracy
 
