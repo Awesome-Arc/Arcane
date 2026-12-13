@@ -79,7 +79,8 @@ private:
     void run_ple(int il, int ntok, float * res_hc = nullptr);
     void run_gdn(int il, int ntok);
     void run_qsa(int il, int ntok, int pos0);
-    void run_moe(int il, int ntok, const float * cur_in = nullptr, float * out_buf = nullptr);
+    void run_moe(int il, int ntok, const float * cur_in = nullptr, float * out_buf = nullptr,
+                 float * res_hc = nullptr, const float * inj = nullptr);
 
     sycl::queue & q_;
     std::unique_ptr<Qwen4Model> model_;

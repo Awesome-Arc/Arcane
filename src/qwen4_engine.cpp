@@ -97,9 +97,24 @@ void k_q4_embed(sycl::queue & q, const WRef w, const int32_t * toks, float * res
     });
 }
 
-// ---- Single-token GEMV: y[r] = W[r] . x
+// ---- Single-token GEMV: y[r] = W[r] . x (uses 4 SGs/WG for small row counts to saturate all 20 Xe-cores!)
 template <uint32_t T>
 void k_q4_mv(sycl::queue & q, const WRef w, int cols, int rows, const float * x, float * y) {
+    if (rows <= 512) {
+        constexpr int R4 = 4, W4 = R4 * SG;
+        const size_t groups = ((size_t) rows + R4 - 1) / R4;
+        q.parallel_for(sycl::nd_range<1>(groups * W4, W4), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const auto sg = it.get_sub_group();
+            const int row = (int) (it.get_group(0) * R4 + sg.get_group_id()[0]);
+            if (row >= rows) return;
+            const int lane = (int) sg.get_local_id()[0];
+            const q::Tabs tb;
+            const float acc = lane_dot<T>(row_of(w, (size_t) row), cols, x, x, 1 << 30, lane, tb);
+            const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0) y[row] = sum;
+        });
+        return;
+    }
     const size_t groups = ((size_t) rows + RPG - 1) / RPG;
     q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         const auto sg = it.get_sub_group();
@@ -110,6 +125,66 @@ void k_q4_mv(sycl::queue & q, const WRef w, int cols, int rows, const float * x,
         const float acc = lane_dot<T>(row_of(w, (size_t) row), cols, x, x, 1 << 30, lane, tb);
         const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
         if (lane == 0) y[row] = sum;
+    });
+}
+
+// Fused 2-matrix single-token GEMV sharing same input x and same quant type T
+template <uint32_t T>
+void k_q4_mv2(sycl::queue & q, const WRef w0, int r0, float * y0, const WRef w1, int r1, float * y1, int cols, const float * x) {
+    const int tot = r0 + r1;
+    const size_t groups = ((size_t) tot + RPG - 1) / RPG;
+    q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto sg = it.get_sub_group();
+        const int idx = (int) (it.get_group(0) * RPG + sg.get_group_id()[0]);
+        if (idx >= tot) return;
+        const int lane = (int) sg.get_local_id()[0];
+        const q::Tabs tb;
+        const bool is1 = idx >= r0;
+        const int row = is1 ? (idx - r0) : idx;
+        const float acc = lane_dot<T>(row_of(is1 ? w1 : w0, (size_t) row), cols, x, x, 1 << 30, lane, tb);
+        const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+        if (lane == 0) (is1 ? y1 : y0)[row] = sum;
+    });
+}
+
+// Fused 3-matrix single-token GEMV sharing same input x and same quant type T (QSA Q/K/V)
+template <uint32_t T>
+void k_q4_mv3(sycl::queue & q, const WRef w0, int r0, float * y0, const WRef w1, int r1, float * y1,
+              const WRef w2, int r2, float * y2, int cols, const float * x) {
+    const int r01 = r0 + r1;
+    const int tot = r01 + r2;
+    const size_t groups = ((size_t) tot + RPG - 1) / RPG;
+    q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto sg = it.get_sub_group();
+        const int idx = (int) (it.get_group(0) * RPG + sg.get_group_id()[0]);
+        if (idx >= tot) return;
+        const int lane = (int) sg.get_local_id()[0];
+        const q::Tabs tb;
+        const WRef w = idx < r0 ? w0 : (idx < r01 ? w1 : w2);
+        const int row = idx < r0 ? idx : (idx < r01 ? (idx - r0) : (idx - r01));
+        float * y = idx < r0 ? y0 : (idx < r01 ? y1 : y2);
+        const float acc = lane_dot<T>(row_of(w, (size_t) row), cols, x, x, 1 << 30, lane, tb);
+        const float sum = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+        if (lane == 0) y[row] = sum;
+    });
+}
+
+// Fused shared expert gate + up + SwiGLU for ntok == 1 (1 launch instead of 3, 4 SGs/WG for high occupancy!)
+template <uint32_t T>
+void k_q4_shexp_gate_up_swiglu(sycl::queue & q, const WRef wg, const WRef wu, int D, int nff, const float * x, float * out) {
+    constexpr int R4 = 4, W4 = R4 * SG;
+    const size_t groups = ((size_t) nff + R4 - 1) / R4;
+    q.parallel_for(sycl::nd_range<1>(groups * W4, W4), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto sg = it.get_sub_group();
+        const int row = (int) (it.get_group(0) * R4 + sg.get_group_id()[0]);
+        if (row >= nff) return;
+        const int lane = (int) sg.get_local_id()[0];
+        const q::Tabs tb;
+        const float ga = lane_dot<T>(row_of(wg, (size_t) row), D, x, x, 1 << 30, lane, tb);
+        const float ua = lane_dot<T>(row_of(wu, (size_t) row), D, x, x, 1 << 30, lane, tb);
+        const float gv = sycl::reduce_over_group(sg, ga, sycl::plus<float>());
+        const float uv = sycl::reduce_over_group(sg, ua, sycl::plus<float>());
+        if (lane == 0) out[row] = siluf(gv) * uv;
     });
 }
 
@@ -333,6 +408,29 @@ void k_q4_moe_gate_up_swiglu(sycl::queue & q, const WRef w, int D, int nff, cons
 template <uint32_t T>
 void k_q4_moe_down_sum(sycl::queue & q, const WRef w, int nff, int D, const float * act,
                        const int32_t * ids, const float * wts, int n_used, float * y) {
+    if (n_used == 8 && (D % 2) == 0) {
+        // High-occupancy k_down8: 2 rows x 8 experts per WG -> D/2 = 1024 WGs across 20 Xe-cores!
+        q.submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> part(RPG, cgh);
+            cgh.parallel_for(sycl::nd_range<1>((size_t) (D / 2) * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+                const auto sg = it.get_sub_group();
+                const int s = (int) sg.get_group_id()[0], lane = (int) sg.get_local_id()[0];
+                const int k = s & 7, row = (int) it.get_group(0) * 2 + (s >> 3);
+                const int e = ids[k];
+                const q::Tabs tb;
+                const float a = lane_dot<T>(row_of(w, (size_t) e * D + row), nff, act + (size_t) k * nff, act, 1 << 30, lane, tb);
+                const float v = sycl::reduce_over_group(sg, a, sycl::plus<float>());
+                if (lane == 0) part[s] = wts[k] * v;
+                sycl::group_barrier(it.get_group());
+                if (k == 0 && lane == 0) {
+                    float tot = 0.0f;
+                    for (int j = 0; j < 8; ++j) tot += part[s + j];
+                    y[row] = tot;
+                }
+            });
+        });
+        return;
+    }
     const size_t groups = ((size_t) D + RPG - 1) / RPG;
     q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         const auto sg = it.get_sub_group();
@@ -347,6 +445,50 @@ void k_q4_moe_down_sum(sycl::queue & q, const WRef w, int nff, int D, const floa
             tot += wts[k] * sycl::reduce_over_group(sg, a, sycl::plus<float>());
         }
         if (lane == 0) y[row] = tot;
+    });
+}
+
+// ---- Fused Hyper-Connections 1-token kernels (eliminates 162 launches/tok + d_hc_gate_ round-trip!)
+template <uint32_t T>
+void k_q4_hc_down_silu_split(sycl::queue & q, const WRef w, int cols, int lr, int hc, bool has_inj,
+                             const float * xn, float * lo, float * inj) {
+    constexpr int R4 = 4, W4 = R4 * SG;
+    const int rows = lr + (has_inj ? hc : 0);
+    const float inv_hc = 1.0f / (float) hc;
+    const size_t groups = ((size_t) rows + R4 - 1) / R4;
+    q.parallel_for(sycl::nd_range<1>(groups * W4, W4), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto sg = it.get_sub_group();
+        const int row = (int) (it.get_group(0) * R4 + sg.get_group_id()[0]);
+        if (row >= rows) return;
+        const int lane = (int) sg.get_local_id()[0];
+        const q::Tabs tb;
+        const float acc = lane_dot<T>(row_of(w, (size_t) row), cols, xn, xn, 1 << 30, lane, tb);
+        const float v = sycl::reduce_over_group(sg, acc, sycl::plus<float>()) * inv_hc;
+        if (lane == 0) {
+            if (row < lr) lo[row] = siluf(v);
+            else inj[row - lr] = v;
+        }
+    });
+}
+
+template <uint32_t T>
+void k_q4_hc_up_mix(sycl::queue & q, const WRef w_up, int lr, int hc, int D,
+                    const float * lo, const float * xn, float * cur) {
+    const float inv_hc = 1.0f / (float) hc;
+    const size_t groups = ((size_t) D + RPG - 1) / RPG;
+    q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto sg = it.get_sub_group();
+        const int d = (int) (it.get_group(0) * RPG + sg.get_group_id()[0]);
+        if (d >= D) return;
+        const int lane = (int) sg.get_local_id()[0];
+        const q::Tabs tb;
+        float out = 0.0f;
+        for (int c = 0; c < hc; ++c) {
+            const float acc = lane_dot<T>(row_of(w_up, (size_t) c * D + d), lr, lo, lo, 1 << 30, lane, tb);
+            const float g = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+            if (lane == 0) out += xn[(size_t) c * D + d] * sigmoidf(g);
+        }
+        if (lane == 0) cur[d] = out * inv_hc;
     });
 }
 
@@ -626,6 +768,90 @@ void k_q4_gdn_recur(sycl::queue & q, const float * qkv_conv, const float * beta_
     });
 }
 
+// Fused 1-token GDN conv1d + SiLU + Q/K L2-norm (replaces conv_silu + l2norm_prep = saves 2 launches/layer!)
+void k_q4_gdn_conv_silu_l2norm_1tok(sycl::queue & q, const float * qkvz, const float * w_conv,
+                                    float * hist, float * out, int conv_dim, int kern, int H_k, int S, float eps) {
+    const int n_heads = conv_dim / S;  // 64 heads of 128
+    const int n_qk = 2 * H_k;
+    q.parallel_for(sycl::nd_range<1>((size_t) n_heads * S, S), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto grp = it.get_group();
+        const int h = (int) it.get_group(0);
+        const int d = (int) it.get_local_id(0);
+        const int ch = h * S + d;
+        const float * wp = w_conv + (size_t) ch * kern;
+        const float h0 = hist[ch];
+        const float h1 = hist[(size_t) conv_dim + ch];
+        const float h2 = hist[(size_t) 2 * conv_dim + ch];
+        const float x0 = qkvz[ch];
+        float v = siluf(wp[0] * h0 + wp[1] * h1 + wp[2] * h2 + wp[3] * x0);
+        hist[ch] = h1;
+        hist[(size_t) conv_dim + ch] = h2;
+        hist[(size_t) 2 * conv_dim + ch] = x0;
+        if (h < n_qk) {
+            const float ss = sycl::reduce_over_group(grp, v * v, sycl::plus<float>());
+            v *= sycl::rsqrt(ss + eps);
+        }
+        out[ch] = v;
+    });
+}
+
+// Fused 1-token GDN recurrence + beta/g prep + RMSNorm + sigmoid(z) gate with 128-bit float4 state I/O!
+void k_q4_gdn_recur_norm_gate_1tok(sycl::queue & q, const float * qkv_conv, const float * qkvz, size_t z_off,
+                                   const float * ba, const float * dt_bias, const float * ssm_a, const float * ssm_norm,
+                                   float * state, float * out, int H_k, int H_v, int S, float eps) {
+    const int k_off = H_k * S;
+    const int v_off = 2 * H_k * S;
+    const float q_scale = 1.0f / std::sqrt((float) S);
+    q.submit([&](sycl::handler & cgh) {
+        sycl::local_accessor<float, 1> sout(128, cgh);
+        cgh.parallel_for(sycl::nd_range<1>((size_t) H_v * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+            const auto grp = it.get_group();
+            const auto sg = it.get_sub_group();
+            const int hv = (int) it.get_group(0);
+            const int hk = hv % H_k;
+            const int tid = (int) it.get_local_id(0);
+            const int sgid = (int) sg.get_group_id()[0];
+            const int lane = (int) sg.get_local_id()[0];
+            const int j0 = sgid * 8;
+            const int i0 = lane * 8;
+
+            const float beta_t = sigmoidf(ba[hv]);
+            const float exp_g = sycl::exp(softplusf(ba[H_v + hv] + dt_bias[hv]) * ssm_a[hv]);
+            const float * qp = qkv_conv + (size_t) hk * S + i0;
+            const float * kp = qkv_conv + k_off + (size_t) hk * S + i0;
+            const float * vp = qkv_conv + v_off + (size_t) hv * S + j0;
+            const sycl::float4 k0 = *(const sycl::float4 *) kp, k1 = *(const sycl::float4 *) (kp + 4);
+            const sycl::float4 q0 = *(const sycl::float4 *) qp, q1 = *(const sycl::float4 *) (qp + 4);
+
+            float * st = state + (size_t) hv * S * S;
+            for (int r = 0; r < 8; ++r) {
+                float * sr = st + (size_t) (j0 + r) * S + i0;
+                sycl::float4 m0 = *(const sycl::float4 *) sr * exp_g;
+                sycl::float4 m1 = *(const sycl::float4 *) (sr + 4) * exp_g;
+                const float dk = m0[0] * k0[0] + m0[1] * k0[1] + m0[2] * k0[2] + m0[3] * k0[3] +
+                                 m1[0] * k1[0] + m1[1] * k1[1] + m1[2] * k1[2] + m1[3] * k1[3];
+                const float dot_k = sycl::reduce_over_group(sg, dk, sycl::plus<float>());
+                const float delta = (vp[r] - dot_k) * beta_t;
+                m0 += delta * k0;
+                m1 += delta * k1;
+                *(sycl::float4 *) sr = m0;
+                *(sycl::float4 *) (sr + 4) = m1;
+                const float dq = m0[0] * q0[0] + m0[1] * q0[1] + m0[2] * q0[2] + m0[3] * q0[3] +
+                                 m1[0] * q1[0] + m1[1] * q1[1] + m1[2] * q1[2] + m1[3] * q1[3];
+                const float dot_q = sycl::reduce_over_group(sg, dq, sycl::plus<float>());
+                if (lane == 0) sout[j0 + r] = dot_q * q_scale;
+            }
+            sycl::group_barrier(grp);
+            const float v = tid < S ? sout[tid] : 0.0f;
+            const float inv = sycl::rsqrt(sycl::reduce_over_group(grp, v * v, sycl::plus<float>()) / (float) S + eps);
+            if (tid < S) {
+                const float zv = qkvz[z_off + (size_t) hv * S + tid];
+                out[(size_t) hv * S + tid] = (v * inv * ssm_norm[tid]) * sigmoidf(zv);
+            }
+        });
+    });
+}
+
 void k_q4_gdn_norm_gate(sycl::queue & q, float * gdn_out, const float * qkvz, size_t qkvz_stride, size_t z_off,
                         const float * ssm_norm, int ntok, int H_v, int S, float eps) {
     const int val_dim = H_v * S;
@@ -720,42 +946,62 @@ void k_q4_idx_q_norm_rope(sycl::queue & q, float * idx_q, const float * w_qnorm,
     });
 }
 
-// Score all visible pools b < (pos0 + t + 1) / kpool for every token t in [0, ntok)
+// Score all visible pools b < (pos0 + t + 1) / kpool using register-cached q_idx + 128-bit half8 loads (4 pools/SG!)
 void k_q4_idx_score(sycl::queue & q, const float * idx_q, const sycl::half * k_pool, float * scores,
                     int ntok, int pos0, int max_pool, int n_idx_h, int idx_dim, int kpool) {
     const float scale = 1.0f / std::sqrt((float) idx_dim);
-    // 1 sub-group computes scores for 1 pool b across all n_idx_h=4 heads (8 dims/lane for idx_dim=128)
-    const int n_wg_p = (max_pool + RPG - 1) / RPG;
+    constexpr int PPS = 4;
+    const int n_vis_max = std::min(max_pool, (pos0 + ntok) / kpool);
+    if (n_vis_max <= 0) return;
+    const int n_sg_p = (n_vis_max + PPS - 1) / PPS;
+    const int n_wg_p = (n_sg_p + RPG - 1) / RPG;
     q.parallel_for(sycl::nd_range<2>({(size_t) ntok, (size_t) n_wg_p * WG}, {1, WG}),
                    [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
         const auto sg = it.get_sub_group();
         const int t = (int) it.get_group(0);
-        const int b = (int) (it.get_group(1) * RPG + sg.get_group_id()[0]);
+        const int b0 = (int) (it.get_group(1) * RPG + sg.get_group_id()[0]) * PPS;
         const int lane = (int) sg.get_local_id()[0];
         const int n_vis = (pos0 + t + 1) / kpool;
-        if (b >= n_vis) return;
-        const sycl::half * kp = k_pool + (size_t) b * idx_dim + lane * 8;
-        float kv[8];
-        for (int e = 0; e < 8; ++e) kv[e] = (float) kp[e];
-        float tot = 0.0f;
+        if (b0 >= n_vis) return;
+
         const float * qbase = idx_q + (size_t) t * n_idx_h * idx_dim + lane * 8;
-        for (int h = 0; h < n_idx_h; ++h) {
-            const float * qp = qbase + (size_t) h * idx_dim;
-            float acc = 0.0f;
-            for (int e = 0; e < 8; ++e) acc += qp[e] * kv[e];
-            const float dot = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
-            if (dot > 0.0f) tot += dot;
+        float qreg[4][8];
+        for (int h = 0; h < 4; ++h) {
+            const sycl::float4 a0 = *(const sycl::float4 *) (qbase + (size_t) h * idx_dim);
+            const sycl::float4 a1 = *(const sycl::float4 *) (qbase + (size_t) h * idx_dim + 4);
+            for (int e = 0; e < 4; ++e) {
+                qreg[h][e] = a0[e];
+                qreg[h][4 + e] = a1[e];
+            }
         }
-        if (lane == 0) scores[(size_t) t * max_pool + b] = tot * scale;
+
+        const int nb = sycl::min(PPS, n_vis - b0);
+        for (int p = 0; p < nb; ++p) {
+            const int b = b0 + p;
+            const sycl::vec<sycl::half, 8> kh = *(const sycl::vec<sycl::half, 8> *) (k_pool + (size_t) b * idx_dim + lane * 8);
+            float kv[8];
+            for (int e = 0; e < 8; ++e) kv[e] = (float) kh[e];
+            float tot = 0.0f;
+            for (int h = 0; h < 4; ++h) {
+                float acc = 0.0f;
+                for (int e = 0; e < 8; ++e) acc += qreg[h][e] * kv[e];
+                const float dot = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                if (dot > 0.0f) tot += dot;
+            }
+            if (lane == 0) scores[(size_t) t * max_pool + b] = tot * scale;
+        }
     });
 }
 
-// Exact O(N) 4-pass 8-bit MSB radix select for Top-K pools (K = 512) per token t where n_vis > K.
-// Since every visible score is >= 0.0f, its IEEE-754 uint32 bit pattern is strictly order-preserving!
+// Exact O(N) 3-pass 10-bit MSB radix select for Top-K pools (K = 512) per token t where n_vis > K.
+// Since every visible score is >= 0.0f, its IEEE-754 uint32 bit pattern (sign bit 31 == 0) has 31 active bits:
+// Pass 0: bits 30..20 (11 bits -> 2048 buckets, 8 KB SLM; 4-8x lower SLM atomic contention!)
+// Pass 1: bits 19..10 (10 bits -> 1024 buckets)
+// Pass 2: bits  9.. 0 (10 bits -> 1024 buckets)
 void k_q4_idx_topk(sycl::queue & q, const float * scores, int32_t * top_pools,
                    int ntok, int pos0, int max_pool, int kpool, int top_k_pools) {
     q.submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<uint32_t, 1> hist(256, cgh);
+        sycl::local_accessor<uint32_t, 1> hist(2048, cgh);
         sycl::local_accessor<uint32_t, 1> shared_u(4, cgh);  // [0]=prefix, [1]=rem, [2]=out_cnt, [3]=eq_left
         cgh.parallel_for(sycl::nd_range<1>((size_t) ntok * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
             const auto grp = it.get_group();
@@ -777,17 +1023,22 @@ void k_q4_idx_topk(sycl::queue & q, const float * scores, int32_t * top_pools,
 
             uint32_t prefix = 0u;
             uint32_t rem = (uint32_t) top_k_pools;
-            for (int pass = 0; pass < 4; ++pass) {
-                const int shift = 24 - pass * 8;
-                const uint32_t mask = pass == 0 ? 0u : (~0u << (shift + 8));
-                hist[tid] = 0u;
+            const int shifts[3] = {20, 10, 0};
+            const uint32_t nbk[3] = {2048u, 1024u, 1024u};
+            const uint32_t masks[3] = {0u, 0xFFF00000u, 0xFFFFFC00u};
+            for (int pass = 0; pass < 3; ++pass) {
+                const int shift = shifts[pass];
+                const uint32_t nb = nbk[pass];
+                const uint32_t mask = masks[pass];
+                const uint32_t bmask = nb - 1u;
+                for (uint32_t i = (uint32_t) tid; i < nb; i += WG) hist[i] = 0u;
                 sycl::group_barrier(grp);
 
                 for (int b = tid; b < n_vis; b += WG) {
                     const float fv = sc[b];
                     const uint32_t u = fv > 0.0f ? sycl::bit_cast<uint32_t>(fv) : 0u;
                     if ((u & mask) == prefix) {
-                        const uint32_t bucket = (u >> shift) & 0xFFu;
+                        const uint32_t bucket = (u >> shift) & bmask;
                         sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::work_group,
                                          sycl::access::address_space::local_space>(hist[bucket])
                             .fetch_add(1u);
@@ -798,7 +1049,7 @@ void k_q4_idx_topk(sycl::queue & q, const float * scores, int32_t * top_pools,
                 if (tid == 0) {
                     uint32_t acc = 0u;
                     uint32_t chosen = 0u;
-                    for (int bk = 255; bk >= 0; --bk) {
+                    for (int bk = (int) nb - 1; bk >= 0; --bk) {
                         const uint32_t c = hist[bk];
                         if (acc + c >= rem) {
                             chosen = (uint32_t) bk;
@@ -1235,19 +1486,27 @@ void k_q4_swiglu_inplace(sycl::queue & q, float * gate, const float * up, size_t
     });
 }
 
-void k_q4_shexp_gate_add(sycl::queue & q, const float * cur, const float * w_gate, const float * shexp,
-                         float * moe_out, int ntok, int D) {
+// Fused shared expert gate_add + hc_combine (eliminates 40 launches/tok + d_block_out_ round-trip!)
+void k_q4_shexp_gate_hc_combine(sycl::queue & q, const float * cur, const float * w_gate, const float * shexp,
+                                const float * moe_out, const float * inj, float * res_hc, int ntok, int hc, int D) {
     q.parallel_for(sycl::nd_range<1>((size_t) ntok * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
         const auto grp = it.get_group();
         const int t = (int) it.get_group(0);
         const int tid = (int) it.get_local_id(0);
         const float * x = cur + (size_t) t * D;
         const float * s = shexp + (size_t) t * D;
-        float * o = moe_out + (size_t) t * D;
+        const float * m = moe_out + (size_t) t * D;
+        const float * ij = inj + (size_t) t * hc;
+        float * r = res_hc + (size_t) t * hc * D;
         float dot = 0.0f;
         for (int d = tid; d < D; d += WG) dot += x[d] * w_gate[d];
         const float g = sigmoidf(sycl::reduce_over_group(grp, dot, sycl::plus<float>()));
-        for (int d = tid; d < D; d += WG) o[d] += g * s[d];
+        float w[4];
+        for (int c = 0; c < hc; ++c) w[c] = 2.0f * sigmoidf(ij[c]);
+        for (int d = tid; d < D; d += WG) {
+            const float bo = m[d] + g * s[d];
+            for (int c = 0; c < hc; ++c) r[(size_t) c * D + d] += w[c] * bo;
+        }
     });
 }
 
@@ -1616,6 +1875,25 @@ void Qwen4Engine::run_hc_pre(const float * res_hc, const W & w_norm, const W & w
     float * cur_dst = out_cur ? out_cur : d_cur_;
     float * inj_dst = out_inj ? out_inj : d_hc_inj_;
     k_q4_hc_norm(q_, res_hc, (const float *) w_norm.p, d_hc_xn_, ntok, hc, D, hp_.eps);
+    if (ntok == 1) {
+        if (has_inject && w_down_inj.ok()) {
+            dispatch_q4_mm(w_down_inj.ktype, [&](auto tag) {
+                k_q4_hc_down_silu_split<tag.value>(q_, wref(w_down_inj), hc_dim, lr, hc, true, d_hc_xn_, d_hc_lo_, inj_dst);
+            });
+        } else if (!has_inject) {
+            dispatch_q4_mm(w_down.ktype, [&](auto tag) {
+                k_q4_hc_down_silu_split<tag.value>(q_, wref(w_down), hc_dim, lr, hc, false, d_hc_xn_, d_hc_lo_, nullptr);
+            });
+        } else {
+            run_matvec_or_gemm(w_down, d_hc_xn_, hc_dim, d_hc_lo_, lr, 1);
+            if (w_inj.ok()) run_matvec_or_gemm(w_inj, d_hc_xn_, hc_dim, inj_dst, hc, 1);
+            k_q4_hc_silu_split(q_, nullptr, d_hc_lo_, inj_dst, 1, lr, hc, false, true);
+        }
+        dispatch_q4_mm(w_up.ktype, [&](auto tag) {
+            k_q4_hc_up_mix<tag.value>(q_, wref(w_up), lr, hc, D, d_hc_lo_, d_hc_xn_, cur_dst);
+        });
+        return;
+    }
     if (has_inject && w_down_inj.ok()) {
         run_matvec_or_gemm(w_down_inj, d_hc_xn_, hc_dim, d_hc_lo_inj_, lr + hc, ntok);
         k_q4_hc_silu_split(q_, d_hc_lo_inj_, d_hc_lo_, inj_dst, ntok, lr, hc, true, true);
@@ -1702,27 +1980,42 @@ void Qwen4Engine::run_gdn(int il, int ntok) {
     const int val_dim = hp_.gdn_val_dim();
     const int qkvz_dim = conv_dim + val_dim;
 
-    if (L.wqkv_z.ok()) {
-        run_matvec_or_gemm(L.wqkv_z, d_cur_, D, d_qkvz_, qkvz_dim, ntok);
+    if (ntok == 1 && L.wqkv_z.ok() && L.ssm_beta_alpha.ok() && L.wqkv_z.ktype == L.ssm_beta_alpha.ktype) {
+        dispatch_q4_mm(L.wqkv_z.ktype, [&](auto tag) {
+            k_q4_mv2<tag.value>(q_, wref(L.wqkv_z), qkvz_dim, d_qkvz_,
+                                wref(L.ssm_beta_alpha), 2 * hp_.ssm_dt_rank, d_ba_, D, d_cur_);
+        });
     } else {
-        run_matvec_or_gemm(L.wqkv, d_cur_, D, d_qkvz_, qkvz_dim, ntok);
-        run_matvec_or_gemm(L.wqkv_gate, d_cur_, D, d_qkvz_ + conv_dim, qkvz_dim, ntok);
-    }
-    if (L.ssm_beta_alpha.ok()) {
-        run_matvec_or_gemm(L.ssm_beta_alpha, d_cur_, D, d_ba_, 2 * hp_.ssm_dt_rank, ntok);
-    } else {
-        run_matvec_or_gemm(L.ssm_beta, d_cur_, D, d_ba_, 2 * hp_.ssm_dt_rank, ntok);
-        run_matvec_or_gemm(L.ssm_alpha, d_cur_, D, d_ba_ + hp_.ssm_dt_rank, 2 * hp_.ssm_dt_rank, ntok);
+        if (L.wqkv_z.ok()) {
+            run_matvec_or_gemm(L.wqkv_z, d_cur_, D, d_qkvz_, qkvz_dim, ntok);
+        } else {
+            run_matvec_or_gemm(L.wqkv, d_cur_, D, d_qkvz_, qkvz_dim, ntok);
+            run_matvec_or_gemm(L.wqkv_gate, d_cur_, D, d_qkvz_ + conv_dim, qkvz_dim, ntok);
+        }
+        if (L.ssm_beta_alpha.ok()) {
+            run_matvec_or_gemm(L.ssm_beta_alpha, d_cur_, D, d_ba_, 2 * hp_.ssm_dt_rank, ntok);
+        } else {
+            run_matvec_or_gemm(L.ssm_beta, d_cur_, D, d_ba_, 2 * hp_.ssm_dt_rank, ntok);
+            run_matvec_or_gemm(L.ssm_alpha, d_cur_, D, d_ba_ + hp_.ssm_dt_rank, 2 * hp_.ssm_dt_rank, ntok);
+        }
     }
 
-    k_q4_gdn_conv_silu(q_, d_qkvz_, qkvz_dim, (const float *) L.ssm_conv1d.p, gdn_conv_[slot], d_qkv_conv_,
-                       ntok, conv_dim, hp_.ssm_conv_kernel);
-    k_q4_gdn_l2norm_prep(q_, d_qkv_conv_, d_ba_, (const float *) L.ssm_dt.p, (const float *) L.ssm_a.p,
-                         d_beta_g_, ntok, conv_dim, hp_.ssm_n_group, hp_.ssm_dt_rank, hp_.ssm_state_size, hp_.eps);
-    k_q4_gdn_recur(q_, d_qkv_conv_, d_beta_g_, gdn_state_[slot], d_gdn_out_,
-                   ntok, conv_dim, hp_.ssm_n_group, hp_.ssm_dt_rank, hp_.ssm_state_size);
-    k_q4_gdn_norm_gate(q_, d_gdn_out_, d_qkvz_, qkvz_dim, conv_dim, (const float *) L.ssm_norm.p,
-                       ntok, hp_.ssm_dt_rank, hp_.ssm_state_size, hp_.eps);
+    if (ntok == 1 && hp_.ssm_conv_kernel == 4) {
+        k_q4_gdn_conv_silu_l2norm_1tok(q_, d_qkvz_, (const float *) L.ssm_conv1d.p, gdn_conv_[slot], d_qkv_conv_,
+                                       conv_dim, hp_.ssm_conv_kernel, hp_.ssm_n_group, hp_.ssm_state_size, hp_.eps);
+        k_q4_gdn_recur_norm_gate_1tok(q_, d_qkv_conv_, d_qkvz_, conv_dim, d_ba_, (const float *) L.ssm_dt.p,
+                                      (const float *) L.ssm_a.p, (const float *) L.ssm_norm.p, gdn_state_[slot], d_gdn_out_,
+                                      hp_.ssm_n_group, hp_.ssm_dt_rank, hp_.ssm_state_size, hp_.eps);
+    } else {
+        k_q4_gdn_conv_silu(q_, d_qkvz_, qkvz_dim, (const float *) L.ssm_conv1d.p, gdn_conv_[slot], d_qkv_conv_,
+                           ntok, conv_dim, hp_.ssm_conv_kernel);
+        k_q4_gdn_l2norm_prep(q_, d_qkv_conv_, d_ba_, (const float *) L.ssm_dt.p, (const float *) L.ssm_a.p,
+                             d_beta_g_, ntok, conv_dim, hp_.ssm_n_group, hp_.ssm_dt_rank, hp_.ssm_state_size, hp_.eps);
+        k_q4_gdn_recur(q_, d_qkv_conv_, d_beta_g_, gdn_state_[slot], d_gdn_out_,
+                       ntok, conv_dim, hp_.ssm_n_group, hp_.ssm_dt_rank, hp_.ssm_state_size);
+        k_q4_gdn_norm_gate(q_, d_gdn_out_, d_qkvz_, qkvz_dim, conv_dim, (const float *) L.ssm_norm.p,
+                           ntok, hp_.ssm_dt_rank, hp_.ssm_state_size, hp_.eps);
+    }
     run_matvec_or_gemm(L.ssm_out, d_gdn_out_, val_dim, d_block_out_, D, ntok);
 }
 
@@ -1751,9 +2044,17 @@ void Qwen4Engine::run_qsa(int il, int ntok, int pos0) {
     }
 
     // 3. Q+Gate, K, V projections + RMSNorm + NeoX IMRoPE + KV store
-    run_matvec_or_gemm(L.wq, d_cur_, D, d_qg_, hp_.n_head * 2 * hd, ntok);
-    run_matvec_or_gemm(L.wk, d_cur_, D, d_k_, hp_.n_head_kv * hd, ntok);
-    run_matvec_or_gemm(L.wv, d_cur_, D, d_v_, hp_.n_head_kv * hd, ntok);
+    if (ntok == 1 && L.wq.ktype == L.wk.ktype && L.wq.ktype == L.wv.ktype) {
+        dispatch_q4_mm(L.wq.ktype, [&](auto tag) {
+            k_q4_mv3<tag.value>(q_, wref(L.wq), hp_.n_head * 2 * hd, d_qg_,
+                                wref(L.wk), hp_.n_head_kv * hd, d_k_,
+                                wref(L.wv), hp_.n_head_kv * hd, d_v_, D, d_cur_);
+        });
+    } else {
+        run_matvec_or_gemm(L.wq, d_cur_, D, d_qg_, hp_.n_head * 2 * hd, ntok);
+        run_matvec_or_gemm(L.wk, d_cur_, D, d_k_, hp_.n_head_kv * hd, ntok);
+        run_matvec_or_gemm(L.wv, d_cur_, D, d_v_, hp_.n_head_kv * hd, ntok);
+    }
     k_q4_qsa_prep_kv(q_, d_qg_, d_k_, d_v_, (const float *) L.attn_q_norm.p, (const float *) L.attn_k_norm.p,
                      d_q_, d_gate_, k_q_[slot], k_s_[slot], v_q_[slot], v_s_[slot],
                      ntok, pos0, n_ctx_, hp_.n_head, hp_.n_head_kv, hd,
@@ -1774,7 +2075,8 @@ void Qwen4Engine::run_qsa(int il, int ntok, int pos0) {
     run_matvec_or_gemm(L.wo, d_gdn_out_, hp_.n_head * hd, d_block_out_, D, ntok);
 }
 
-void Qwen4Engine::run_moe(int il, int ntok, const float * cur_in, float * out_buf) {
+void Qwen4Engine::run_moe(int il, int ntok, const float * cur_in, float * out_buf,
+                          float * res_hc, const float * inj) {
     const auto & L = model_->layers[il];
     const int D = hp_.n_embd;
     const int n_exp = hp_.n_expert;
@@ -1782,18 +2084,29 @@ void Qwen4Engine::run_moe(int il, int ntok, const float * cur_in, float * out_bu
     const int nff = hp_.n_ff_exp;
     const float * x_cur = cur_in ? cur_in : d_cur_;
     float * y_out = out_buf ? out_buf : d_block_out_;
+    float * rh_out = res_hc ? res_hc : d_res_hc_;
+    const float * inj_in = inj ? inj : d_hc_inj_;
 
     // 1. Router: softmax BEFORE top-k, normalize top-8 weights
     run_matvec_or_gemm(L.gate_inp, x_cur, D, d_router_, n_exp, ntok);
     k_q4_route(q_, d_router_, d_exp_ids_, d_exp_wts_, ntok, n_exp, n_used);
 
-    // 2. Routed MoE + Shared Expert (overlapped on GPU while CPU computes offloaded decode MoE!)
+    // 2. Routed MoE + Fused Shared Expert (overlapped on GPU while CPU computes offloaded decode MoE!)
     if (ntok == 1) {
-        if (!model_->offloaded[il]) {
-            run_matvec_or_gemm(L.gate_shexp, x_cur, D, d_shexp_g_, hp_.n_ff_shexp, 1);
-            run_matvec_or_gemm(L.up_shexp, x_cur, D, d_shexp_u_, hp_.n_ff_shexp, 1);
-            k_q4_swiglu_inplace(q_, d_shexp_g_, d_shexp_u_, (size_t) hp_.n_ff_shexp);
+        auto launch_shexp_1tok = [&]() {
+            if (L.gate_shexp.ktype == L.up_shexp.ktype) {
+                dispatch_q4_mm(L.gate_shexp.ktype, [&](auto tag) {
+                    k_q4_shexp_gate_up_swiglu<tag.value>(q_, wref(L.gate_shexp), wref(L.up_shexp), D, hp_.n_ff_shexp, x_cur, d_shexp_g_);
+                });
+            } else {
+                run_matvec_or_gemm(L.gate_shexp, x_cur, D, d_shexp_g_, hp_.n_ff_shexp, 1);
+                run_matvec_or_gemm(L.up_shexp, x_cur, D, d_shexp_u_, hp_.n_ff_shexp, 1);
+                k_q4_swiglu_inplace(q_, d_shexp_g_, d_shexp_u_, (size_t) hp_.n_ff_shexp);
+            }
             run_matvec_or_gemm(L.down_shexp, d_shexp_g_, hp_.n_ff_shexp, d_shexp_out_, D, 1);
+        };
+        if (!model_->offloaded[il]) {
+            launch_shexp_1tok();
             dispatch_q4_mm(L.gate_up.ktype, [&](auto tag) {
                 k_q4_moe_gate_up_swiglu<tag.value>(q_, wref(L.gate_up), D, nff, x_cur, d_exp_ids_, n_used, d_moe_act_f_);
             });
@@ -1801,19 +2114,17 @@ void Qwen4Engine::run_moe(int il, int ntok, const float * cur_in, float * out_bu
                 k_q4_moe_down_sum<tag.value>(q_, wref(L.down), nff, D, d_moe_act_f_, d_exp_ids_, d_exp_wts_, n_used, y_out);
             });
         } else {
-            // Pull x, ids, wts into pinned host memory first, then overlap GPU shexp with CPU run_swiglu()!
+            // Pull x, ids, wts into pinned host memory first, then overlap fused GPU shexp with CPU run_swiglu()!
             q_.memcpy(h_moe_x_, x_cur, (size_t) D * sizeof(float));
             q_.memcpy(h_moe_ids_, d_exp_ids_, (size_t) n_used * sizeof(int32_t));
             q_.memcpy(h_moe_wts_, d_exp_wts_, (size_t) n_used * sizeof(float));
             q_.wait();
-            run_matvec_or_gemm(L.gate_shexp, x_cur, D, d_shexp_g_, hp_.n_ff_shexp, 1);
-            run_matvec_or_gemm(L.up_shexp, x_cur, D, d_shexp_u_, hp_.n_ff_shexp, 1);
-            k_q4_swiglu_inplace(q_, d_shexp_g_, d_shexp_u_, (size_t) hp_.n_ff_shexp);
-            run_matvec_or_gemm(L.down_shexp, d_shexp_g_, hp_.n_ff_shexp, d_shexp_out_, D, 1);
+            launch_shexp_1tok();
             cpu_experts_.run_swiglu(L.gate_up, L.down, h_moe_x_, h_moe_ids_, h_moe_wts_, n_used, nff, D, h_moe_y_);
             q_.memcpy(y_out, h_moe_y_, (size_t) D * sizeof(float));
         }
-        k_q4_shexp_gate_add(q_, x_cur, (const float *) L.gate_inp_shexp.p, d_shexp_out_, y_out, 1, D);
+        k_q4_shexp_gate_hc_combine(q_, x_cur, (const float *) L.gate_inp_shexp.p, d_shexp_out_, y_out,
+                                   inj_in, rh_out, 1, hp_.hc_mult, D);
         return;
     } else {
         const int n_pairs = ntok * n_used;
@@ -1895,16 +2206,17 @@ void Qwen4Engine::run_moe(int il, int ntok, const float * cur_in, float * out_bu
         }
     }
 
-    // 3. Shared expert in TB_ sub-chunks (reuses TB_-sized scratch cleanly even when ntok == MB_)
+    // 3. Shared expert in TB_ sub-chunks + fused hc_combine directly into rh_out!
     for (int off = 0; off < ntok; off += TB_) {
         const int n = std::min(TB_, ntok - off);
         const float * xo = x_cur + (size_t) off * D;
-        float * yo = y_out + (size_t) off * D;
+        const float * yo = y_out + (size_t) off * D;
         run_matvec_or_gemm(L.gate_shexp, xo, D, d_shexp_g_, hp_.n_ff_shexp, n);
         run_matvec_or_gemm(L.up_shexp, xo, D, d_shexp_u_, hp_.n_ff_shexp, n);
         k_q4_swiglu_inplace(q_, d_shexp_g_, d_shexp_u_, (size_t) n * hp_.n_ff_shexp);
         run_matvec_or_gemm(L.down_shexp, d_shexp_g_, hp_.n_ff_shexp, d_shexp_out_, D, n);
-        k_q4_shexp_gate_add(q_, xo, (const float *) L.gate_inp_shexp.p, d_shexp_out_, yo, n, D);
+        k_q4_shexp_gate_hc_combine(q_, xo, (const float *) L.gate_inp_shexp.p, d_shexp_out_, yo,
+                                   inj_in + (size_t) off * hp_.hc_mult, rh_out + (size_t) off * hp_.hc_dim(), n, hp_.hc_mult, D);
     }
 }
 
@@ -1934,8 +2246,7 @@ void Qwen4Engine::run_forward(const int * tokens, int ntok, int pos0, bool compu
         k_q4_hc_combine(q_, d_res_hc_, d_block_out_, d_hc_inj_, ntok, hp_.hc_mult, hp_.n_embd);
 
         run_hc_pre(d_res_hc_, L.hc_ffn_norm, L.hc_ffn_down_inject, L.hc_ffn_down, L.hc_ffn_inject, L.hc_ffn_up, ntok, true);
-        run_moe(il, ntok);
-        k_q4_hc_combine(q_, d_res_hc_, d_block_out_, d_hc_inj_, ntok, hp_.hc_mult, hp_.n_embd);
+        run_moe(il, ntok);  // fused with hc_combine!
     }
 
     // 4. Final hc_head mix + lm_head on the last token only
@@ -1995,9 +2306,8 @@ void Qwen4Engine::run_forward_macro(const int * tokens, int ntok, int pos0, bool
                        d_cur_macro_ + (size_t) off * D, d_inj_macro_ + (size_t) off * hc);
         }
 
-        // MoE + Shared Expert across ALL ntok tokens at once!
-        run_moe(il, ntok, d_cur_macro_, d_block_out_macro_);
-        k_q4_hc_combine(q_, d_res_hc_macro_, d_block_out_macro_, d_inj_macro_, ntok, hc, D);
+        // MoE + Shared Expert + fused hc_combine across ALL ntok tokens at once!
+        run_moe(il, ntok, d_cur_macro_, d_block_out_macro_, d_res_hc_macro_, d_inj_macro_);
     }
 
     // 3. Final hc_head mix + lm_head on the last token only
