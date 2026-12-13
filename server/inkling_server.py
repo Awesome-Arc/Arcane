@@ -239,6 +239,21 @@ class Engine:
             old, _ = self.stash.pop(0)
             self.lib.ink_drop(self.h, old)
 
+    PREFILL_SLICE = 4096  # a multiple of both engines' macro-prefill blocks, so slicing does not change the math
+    on_progress = None    # on_progress(done, total, seconds): called after every slice of a long prompt
+
+    def _prefill_sliced(self, toks, start):
+        n = len(toks) - start
+        if self.on_progress is None or n <= self.PREFILL_SLICE:
+            self.prefill(toks[start:], start)
+            return
+        t0, done = time.time(), 0
+        while done < n:
+            k = min(self.PREFILL_SLICE, n - done)
+            self.prefill(toks[start + done:start + done + k], start + done)
+            done += k
+            self.on_progress(done, n, time.time() - t0)
+
     def load_prompt(self, toks):
         """Bring the engine to the state after `toks`, reusing what it holds. Returns tokens processed."""
         if len(toks) >= self.n_ctx:
@@ -274,7 +289,7 @@ class Engine:
             else:
                 self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
                 start = 0
-        self.prefill(toks[start:], start)
+        self._prefill_sliced(toks, start)
         self.tokens = list(toks)
         self.prompt_len = len(toks)
         self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, len(toks)))
@@ -548,15 +563,172 @@ class OutputParser:
 
 
 # --------------------------------------------------------------------------------------------------
+# Qwen4 (qwen4exp): tokenizer + chat template come from the GGUF itself; reasoning in <think>...</think>,
+# tool calls as <tool_call><function=NAME><parameter=KEY>VALUE</parameter></function></tool_call>.
+
+Q4_THINK_END, Q4_TOOL, Q4_TOOL_END, Q4_THINK, Q4_IM_END = "</think>", "<tool_call>", "</tool_call>", "<think>", "<|im_end|>"
+
+
+def gguf_architecture(path):
+    """general.architecture of a GGUF (first shard is enough); '' when unreadable."""
+    import struct
+    try:
+        with open(path, "rb") as f:
+            magic, _ver, _nt, nkv = struct.unpack("<4sIQQ", f.read(24))
+            if magic != b"GGUF":
+                return ""
+            fixed = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+
+            def rstr():
+                return f.read(struct.unpack("<Q", f.read(8))[0])
+
+            def skip(t):
+                if t in fixed:
+                    f.read(fixed[t])
+                elif t == 8:
+                    rstr()
+                elif t == 9:
+                    et, ln = struct.unpack("<IQ", f.read(12))
+                    if et == 8:
+                        for _ in range(ln):
+                            rstr()
+                    else:
+                        f.read(ln * fixed[et])
+
+            for _ in range(nkv):
+                k = rstr().decode()
+                t = struct.unpack("<I", f.read(4))[0]
+                if k == "general.architecture" and t == 8:
+                    return rstr().decode()
+                skip(t)
+    except (OSError, struct.error, KeyError):
+        pass
+    return ""
+
+
+def load_qwen4_assets(path):
+    """(tokenizer, chat template source) built from the GGUF metadata."""
+    import struct
+    from tokenizers import AddedToken, decoders, models, pre_tokenizers
+    want = {"tokenizer.ggml.tokens", "tokenizer.ggml.merges", "tokenizer.ggml.token_type", "tokenizer.chat_template"}
+    kinds = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+    meta = {}
+    with open(path, "rb") as f:
+        _magic, _ver, _nt, nkv = struct.unpack("<4sIQQ", f.read(24))
+
+        def rstr():
+            return f.read(struct.unpack("<Q", f.read(8))[0]).decode("utf-8", errors="replace")
+
+        def val(t, keep):
+            if t in kinds:
+                fmt = "<" + kinds[t]
+                v = struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+                return v
+            if t == 8:
+                return rstr()
+            et, ln = struct.unpack("<IQ", f.read(12))
+            if et == 8:
+                items = [rstr() for _ in range(ln)]
+                return items if keep else None
+            fmt = "<%d%s" % (ln, kinds[et])
+            items = struct.unpack(fmt, f.read(struct.calcsize(fmt)))
+            return list(items) if keep else None
+
+        for _ in range(nkv):
+            k = rstr()
+            t = struct.unpack("<I", f.read(4))[0]
+            v = val(t, k in want)
+            if k in want:
+                meta[k] = v
+    toks = meta["tokenizer.ggml.tokens"]
+    merges = [tuple(m.split(" ", 1)) for m in meta["tokenizer.ggml.merges"]]
+    tok = Tokenizer(models.BPE(vocab={t: i for i, t in enumerate(toks)}, merges=merges, byte_fallback=False))
+    pat = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+    tok.pre_tokenizer = pre_tokenizers.Sequence([
+        pre_tokenizers.Split(pattern=pat, behavior="isolated", invert=False),
+        pre_tokenizers.ByteLevel(add_prefix_space=False, trim_offsets=True, use_regex=False)])
+    tok.decoder = decoders.ByteLevel(add_prefix_space=False, trim_offsets=True, use_regex=False)
+    tok.add_special_tokens([AddedToken(t, special=True, normalized=False)
+                            for t, tt in zip(toks, meta["tokenizer.ggml.token_type"]) if tt == 3])
+    return tok, meta["tokenizer.chat_template"]
+
+
+def compile_qwen4_template(src):
+    src = re.sub(r"\{%-?\s*(end)?generation\s*-?%\}", "", src)
+    env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+    env.globals["raise_exception"] = _raise
+    env.filters["tojson"] = _tojson
+    return env.from_string(src)
+
+
+class Qwen4Parser(OutputParser):
+    """Qwen4 output: reasoning until </think>, then text; <tool_call> blocks become OpenAI tool calls."""
+
+    def __init__(self, tok, ids, start_mode):
+        super().__init__(tok, ids)
+        self._reset_block(start_mode)
+
+    def feed(self, t):
+        i = self.ids
+        if t == i[Q4_THINK_END]:
+            if self.mode in ("think", "text"):
+                self._flush(final=True)
+            self._reset_block("text")
+        elif t == i[Q4_TOOL]:
+            if self.mode in ("think", "text"):
+                self._flush(final=True)
+            self._reset_block("tool")
+        elif t == i[Q4_TOOL_END]:
+            if self.mode == "tool":
+                self._close_tool()
+            self._reset_block("text")
+        elif t == i[Q4_THINK]:
+            pass
+        elif self.mode in ("think", "text"):
+            self.block.append(t)
+            self.pending.append(t)
+            self._flush()
+        elif self.mode == "tool":
+            self.block.append(t)
+
+    def _close_tool(self):
+        body = self.tok.decode(self.block, skip_special_tokens=False)
+        m = re.search(r"<function=([^>\n]+)>", body)
+        name = m.group(1).strip() if m else ""
+        args = {}
+        for pm in re.finditer(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", body, re.S):
+            raw = pm.group(2)
+            try:
+                args[pm.group(1).strip()] = json.loads(raw)
+            except json.JSONDecodeError:
+                args[pm.group(1).strip()] = raw
+        call = {"id": "call_" + uuid.uuid4().hex[:24], "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}}
+        self.tool_calls.append(call)
+        self.events.append(("tool", call))
+
+
+# --------------------------------------------------------------------------------------------------
 # HTTP
 
 class Server:
     def __init__(self, args):
         self.args = args
-        assets = Path(args.assets) if args.assets else HERE
-        self.tmpl = load_template(assets / "chat_template.jinja")
-        self.tok = Tokenizer.from_file(str(assets / "tokenizer.json"))
-        self.ids = {s: self.tok.token_to_id(s) for s in (T_MODEL, T_THINK, T_TEXT, T_TOOL, T_END, T_STOP)}
+        arch = getattr(args, "arch", "auto")
+        if arch == "auto":
+            arch = "qwen4" if gguf_architecture(args.model).startswith("qwen4") else "inkling"
+        self.arch = arch
+        if arch == "qwen4":
+            self.tok, tmpl_src = load_qwen4_assets(args.model)
+            self.tmpl = compile_qwen4_template(tmpl_src)
+            self.ids = {s: self.tok.token_to_id(s) for s in (Q4_THINK, Q4_THINK_END, Q4_TOOL, Q4_TOOL_END, Q4_IM_END)}
+            self.ids[T_STOP] = self.ids[Q4_IM_END]
+            args.spec_copy, args.spec_dspark, args.spec_dflash2 = False, None, None
+        else:
+            assets = Path(args.assets) if args.assets else HERE
+            self.tmpl = load_template(assets / "chat_template.jinja")
+            self.tok = Tokenizer.from_file(str(assets / "tokenizer.json"))
+            self.ids = {s: self.tok.token_to_id(s) for s in (T_MODEL, T_THINK, T_TEXT, T_TOOL, T_END, T_STOP)}
         self.eos_id = self.tok.token_to_id("<|endoftext|>")
         lib = Path(args.lib) if args.lib else HERE.parent / "build" / "libinkling.so"
         dspark_path = getattr(args, "spec_dspark", None)
@@ -577,12 +749,14 @@ class Server:
         t0 = time.time()
         self.eng = Engine(lib, args.model, args.n_ctx, args.chunk, args.kv_bits, args.stash_ram_gb, dspark_path=dspark_path,
                           dflash2_dir=dflash2_dir)
+        if self.arch == "qwen4":
+            self.eng.STASH_MIN = 1 << 60  # no host-RAM conversation stashes: the 35B model keeps ~13 GiB of experts in RAM
         print(f"engine ready in {time.time() - t0:.1f} s: context {args.n_ctx}, {args.kv_bits}-bit KV cache, prompt chunk {self.eng.chunk}, vocab {self.eng.n_vocab}", flush=True)
         self.model_info = {
             "id": args.name,
             "object": "model",
             "created": int(time.time()),
-            "owned_by": "arcangel",
+            "owned_by": "arcane" if self.arch == "qwen4" else "arcangel",
             "aliases": [args.name],
             "tags": [],
             "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
@@ -613,10 +787,25 @@ class Server:
         top_p = float(body.get("top_p", 1.0))
         top_k = int(body.get("top_k", 0) or 0)
         rng = np.random.default_rng(body["seed"]) if body.get("seed") is not None else self.rng
-        parser = OutputParser(self.tok, self.ids)
+        if self.arch == "qwen4":
+            parser = Qwen4Parser(self.tok, self.ids, "text" if prompt.endswith(Q4_THINK_END) else "think")
+        else:
+            parser = OutputParser(self.tok, self.ids)
         t0 = time.time()
-        processed = self.eng.load_prompt(toks)
+        n_prompt = len(toks)
+
+        def on_progress(done, total, secs):
+            print(f"prefill: {n_prompt - total + done}/{n_prompt} tokens ({100.0 * done / total:.1f}% of new) | "
+                  f"{done / max(secs, 1e-9):.1f} tok/s | {secs:.1f} s", flush=True)
+
+        self.eng.on_progress = on_progress
+        print(f"request: start | prompt {n_prompt} tokens | max_new {max_new} | temp {temp}", flush=True)
+        try:
+            processed = self.eng.load_prompt(toks)
+        finally:
+            self.eng.on_progress = None
         t1 = time.time()
+        last_status = t1
         pos = len(toks)
         stop_id = self.ids[T_STOP]
         eos_id = self.eos_id
@@ -644,6 +833,10 @@ class Server:
             parser.feed(t)
             for kind, val in parser.take():
                 emit(kind, val)
+            now = time.time()
+            if now - last_status >= 5.0:
+                last_status = now
+                print(f"decode: {n_gen} tokens | {n_gen / max(now - t1, 1e-9):.1f} tok/s | {now - t1:.1f} s", flush=True)
             if pos + 1 >= self.eng.n_ctx or n_gen >= max_new:
                 break
             if gone is not None and n_gen - last_gone_check >= 16:
@@ -753,6 +946,12 @@ class Server:
         spec_note = ""
         if spec_steps:
             spec_note = f", {spec_accepted} of {spec_drafted} drafted tokens kept in {spec_steps} checks"
+        pe_ms, ev_ms = (t1 - t0) * 1000.0, (t2 - t1) * 1000.0
+        print(f"prompt eval time = {pe_ms:10.2f} ms / {processed:6d} tokens ({pe_ms / max(processed, 1):8.2f} ms per token, "
+              f"{processed / max(t1 - t0, 1e-9):9.2f} tokens per second) | cached {len(toks) - processed}", flush=True)
+        print(f"       eval time = {ev_ms:10.2f} ms / {n_gen:6d} tokens ({ev_ms / max(n_gen, 1):8.2f} ms per token, "
+              f"{n_gen / max(t2 - t1, 1e-9):9.2f} tokens per second)", flush=True)
+        print(f"      total time = {pe_ms + ev_ms:10.2f} ms / {processed + n_gen:6d} tokens", flush=True)
         print(f"request: prompt {len(toks)} ({processed} new, {t1 - t0:.2f} s), generated {n_gen} "
               f"at {timing['gen_tok_s']} tok/s{spec_note}, finish {finish}", flush=True)
         return {"finish": finish, "tool_calls": parser.tool_calls, "timing": timing}
@@ -881,6 +1080,8 @@ def make_handler(server):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
+    ap.add_argument("--arch", default="auto", choices=("auto", "inkling", "qwen4"),
+                    help="model family (auto: from the GGUF's general.architecture)")
     ap.add_argument("--lib", default=None, help="libinkling.so (default: ../build/libinkling.so)")
     ap.add_argument("--assets", default=None, help="directory with tokenizer.json and chat_template.jinja (default: next to this file)")
     ap.add_argument("--n-ctx", type=int, default=32768)
