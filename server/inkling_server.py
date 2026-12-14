@@ -41,11 +41,15 @@ T_END = "<|end_message|>"
 T_STOP = "<|content_model_end_sampling|>"
 
 
+class ClientGone(Exception):
+    pass
+
+
 # --------------------------------------------------------------------------------------------------
 # engine
 
 class Engine:
-    SNAP_PROMPT, SNAP_ZERO = 0, 9
+    SNAP_PROMPT, SNAP_PREV, SNAP_LAST, SNAP_ZERO = 0, 1, 2, 9
 
     def __init__(self, lib_path, model, n_ctx, chunk, kv_bits=8, stash_ram_gb=None, dspark_path=None, dflash2_dir=None):
         self.lib = ctypes.CDLL(str(lib_path))
@@ -272,27 +276,45 @@ class Engine:
             self._trim_stash(keep=1)  # it is restored next
             pos = self.check(self.lib.ink_restore(self.h, sid))
             self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, pos))
+            if pos > 0:
+                self.check(self.lib.ink_save(self.h, self.SNAP_LAST, pos - 1))  # keep SNAP_LAST about this conversation
             self.tokens, self.prompt_len = list(ptoks), pos
             lcp = self.lcp(self.tokens, toks)
             print(f"cache: switched to a stashed conversation ({pos} tokens)", flush=True)
         elif lcp < self.STASH_MIN and self.prompt_len >= self.STASH_MIN:
             self._stash_active()  # about to overwrite a long conversation
         have = self.tokens
+        if toks and len(toks) == self.prompt_len and lcp == len(toks):
+            # identical to what the engine holds (a client retrying the same request): restore the state
+            # before the last token and run just that token, so logits are fresh without a full re-prefill
+            pos = self.lib.ink_restore(self.h, self.SNAP_LAST)  # -1: no snapshot yet
+            if pos == len(toks) - 1:
+                print(f"cache: identical prompt ({len(toks)} tokens), re-running the last token", flush=True)
+                self.prefill(toks[-1:], pos)
+                self.tokens, self.prompt_len = list(toks), len(toks)
+                self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, len(toks)))
+                return 0
         if lcp == len(have) and lcp < len(toks):
             start = lcp  # the prompt extends what the engine holds
         else:
-            # diverged (or nothing new): roll back to the prompt snapshot if it lies inside the shared prefix
+            # diverged (or nothing new): roll back to a snapshot that lies inside the shared prefix
             # (strictly before the prompt end, so there is at least one token to process), else start over
             pos = self.lib.ink_restore(self.h, self.SNAP_PROMPT)  # -1: no snapshot yet
+            if not (0 < pos <= lcp and pos < len(toks)):
+                pos = self.lib.ink_restore(self.h, self.SNAP_LAST)  # just before the prompt's last token
+            if not (0 < pos <= lcp and pos < len(toks)):
+                pos = self.lib.ink_restore(self.h, self.SNAP_PREV)  # the previous request's prompt end
             if 0 < pos <= lcp and pos < len(toks):
                 start = pos
             else:
                 self.check(self.lib.ink_restore(self.h, self.SNAP_ZERO))
                 start = 0
+            print(f"cache: prompt diverged (held {len(have)}, prompt {len(toks)}, shared {lcp}): restarting from {start}", flush=True)
         self._prefill_sliced(toks, start)
-        self.tokens = list(toks)
-        self.prompt_len = len(toks)
+        prev_len, self.tokens, self.prompt_len = self.prompt_len, list(toks), len(toks)
+        self.check(self.lib.ink_save(self.h, self.SNAP_PREV, prev_len))  # for retries that diverge late
         self.check(self.lib.ink_save(self.h, self.SNAP_PROMPT, len(toks)))
+        self.check(self.lib.ink_save(self.h, self.SNAP_LAST, len(toks) - 1))
         return len(toks) - start
 
 
@@ -776,9 +798,10 @@ class Server:
                                   reasoning_effort=effort, add_generation_prompt=True)
         return prompt
 
-    def generate(self, body, emit, gone=None):
+    def generate(self, body, emit, gone=None, heartbeat=None):
         """Run one chat completion; emit(kind, value) for streaming. Returns the final result dict.
-        gone(): True when the client has disconnected (checked every 16 tokens; generation stops)."""
+        gone(): True when the client has disconnected (checked every 16 tokens; generation stops).
+        heartbeat(): called after every prefill slice, so long cold prefills can keep the stream alive."""
         prompt = self.render(body)
         toks = self.tok.encode(prompt, add_special_tokens=False).ids
         max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or self.args.max_tokens)
@@ -798,10 +821,19 @@ class Server:
             print(f"prefill: {n_prompt - total + done}/{n_prompt} tokens ({100.0 * done / total:.1f}% of new) | "
                   f"{done / max(secs, 1e-9):.1f} tok/s | {secs:.1f} s", flush=True)
 
+            if heartbeat is not None:
+                heartbeat()
+            if gone is not None and gone():
+                raise ClientGone
+
         self.eng.on_progress = on_progress
         print(f"request: start | prompt {n_prompt} tokens | max_new {max_new} | temp {temp}", flush=True)
         try:
             processed = self.eng.load_prompt(toks)
+        except ClientGone:
+            return {"finish": "cancelled", "tool_calls": [], "timing": {"prompt_tokens": n_prompt,
+                    "prompt_processed": 0, "prompt_s": round(time.time() - t0, 3), "completion_tokens": 0,
+                    "gen_s": 0.0, "gen_tok_s": 0.0}}
         finally:
             self.eng.on_progress = None
         t1 = time.time()
@@ -1027,9 +1059,14 @@ def make_handler(server):
                             chunk({"tool_calls": [{"index": n_tools[0], **val}]})
                             n_tools[0] += 1
 
+                    def keepalive():
+                        data = b": keepalive\n\n"
+                        self.wfile.write(f"{len(data):X}\r\n".encode() + data + b"\r\n")
+                        self.wfile.flush()
+
                     try:
                         chunk({"role": "assistant", "content": ""})
-                        res = server.generate(body, emit, self.gone)
+                        res = server.generate(body, emit, self.gone, keepalive)
                         if res["finish"] == "cancelled":
                             print("client went away: generation stopped", flush=True)
                             return
