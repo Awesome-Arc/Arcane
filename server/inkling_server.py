@@ -807,8 +807,9 @@ class Server:
         max_new = int(body.get("max_completion_tokens") or body.get("max_tokens") or self.args.max_tokens)
         max_new = max(1, min(max_new, self.eng.n_ctx - len(toks) - 1))
         temp = float(body.get("temperature", self.args.temperature))
-        top_p = float(body.get("top_p", 1.0))
-        top_k = int(body.get("top_k", 0) or 0)
+        # body values win when present; otherwise the server flags (Qwen4 card thinking defaults: 0.95 / 20)
+        top_p = float(body["top_p"]) if "top_p" in body else self.args.top_p
+        top_k = int(body["top_k"]) if "top_k" in body else self.args.top_k
         rng = np.random.default_rng(body["seed"]) if body.get("seed") is not None else self.rng
         if self.arch == "qwen4":
             parser = Qwen4Parser(self.tok, self.ids, "text" if prompt.endswith(Q4_THINK_END) else "think")
@@ -827,7 +828,7 @@ class Server:
                 raise ClientGone
 
         self.eng.on_progress = on_progress
-        print(f"request: start | prompt {n_prompt} tokens | max_new {max_new} | temp {temp}", flush=True)
+        print(f"request: start | prompt {n_prompt} tokens | max_new {max_new} | temp {temp} | top_p {top_p} | top_k {top_k}", flush=True)
         try:
             processed = self.eng.load_prompt(toks)
         except ClientGone:
@@ -1131,6 +1132,8 @@ def main():
     ap.add_argument("--name", default="inkling-2-mini")
     ap.add_argument("--reasoning-effort", default="low")
     ap.add_argument("--temperature", type=float, default=1.0)
+    ap.add_argument("--top-p", type=float, default=0.95, help="default top_p when the request omits it (Qwen4 thinking card: 0.95)")
+    ap.add_argument("--top-k", type=int, default=20, help="default top_k when the request omits it (Qwen4 thinking card: 20)")
     ap.add_argument("--max-tokens", type=int, default=8192)
     # speculative decoding defaults from the environment (ARCANGEL_SPEC: copy or a DSpark GGUF; ARCANGEL_DFLASH2: the
     # drafter's folder or off), so a container's env file can set them; run.sh passes them as flags
