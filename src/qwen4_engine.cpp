@@ -274,9 +274,9 @@ void k_q4_xmm(sycl::queue & q, const WRef w, int cols, int rows, const float * x
     });
 }
 
-// ---- Grouped XMX GEMM for Qwen4 MoE (SwiGLU gate_up + scatter-add down)
+// ---- Grouped XMX GEMM for Qwen4 MoE (SwiGLU gate_up + split gate/up + scatter-add down)
 constexpr int QGT = 32, QGR = 128, QGK = 128, QGNS = QGR / 16, QGMT = QGT / 8 / (RPG / QGNS);
-enum QGxMode { QGX_SWIGLU, QGX_ADD };
+enum QGxMode { QGX_SWIGLU, QGX_ADD, QGX_SILU, QGX_MUL };
 
 template <uint32_t T, int MODE, typename XT>
 sycl::event k_q4_gxmm(sycl::queue & q, const WRef w, int cols, int rows_e, const XT * x, size_t xs, int pdiv,
@@ -368,6 +368,19 @@ sycl::event k_q4_gxmm(sycl::queue & q, const WRef w, int cols, int rows_e, const
                     const float uv = cval(u, n + QGR / 2);
                     act[(size_t) pair * nff + rt * (QGR / 2) + n] = (sycl::half) (siluf(gv) * uv);
                 }
+            } else if constexpr (MODE == QGX_SILU) {
+                for (int i = t; i < nb * QGR; i += WG) {
+                    const int u = i / QGR, n = i % QGR;
+                    const int pair = pairs[first + u];
+                    act[(size_t) pair * nff + rt * QGR + n] = (sycl::half) siluf(cval(u, n));
+                }
+            } else if constexpr (MODE == QGX_MUL) {
+                for (int i = t; i < nb * QGR; i += WG) {
+                    const int u = i / QGR, n = i % QGR;
+                    const int pair = pairs[first + u];
+                    const size_t idx = (size_t) pair * nff + rt * QGR + n;
+                    act[idx] = (sycl::half) ((float) act[idx] * cval(u, n));
+                }
             } else {
                 for (int i = t; i < nb * QGR; i += WG) {
                     const int u = i / QGR, n = i % QGR;
@@ -402,6 +415,44 @@ void k_q4_moe_gate_up_swiglu(sycl::queue & q, const WRef w, int D, int nff, cons
         const float gv = sycl::reduce_over_group(sg, ga, sycl::plus<float>());
         const float uv = sycl::reduce_over_group(sg, ua, sycl::plus<float>());
         if (lane == 0) act[(size_t) k * nff + r] = siluf(gv) * uv;
+    });
+}
+
+template <uint32_t T>
+void k_q4_moe_gate_silu(sycl::queue & q, const WRef w, int D, int nff, const float * x,
+                        const int32_t * ids, int n_used, float * act) {
+    const size_t nsg = (size_t) n_used * nff;
+    const size_t groups = (nsg + RPG - 1) / RPG;
+    q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto sg = it.get_sub_group();
+        const size_t gid = it.get_group(0) * RPG + sg.get_group_id()[0];
+        if (gid >= nsg) return;
+        const int lane = (int) sg.get_local_id()[0];
+        const int k = (int) (gid / nff), r = (int) (gid % nff);
+        const int e = ids[k];
+        const q::Tabs tb;
+        const float ga = lane_dot<T>(row_of(w, (size_t) e * nff + r), D, x, x, 1 << 30, lane, tb);
+        const float gv = sycl::reduce_over_group(sg, ga, sycl::plus<float>());
+        if (lane == 0) act[(size_t) k * nff + r] = siluf(gv);
+    });
+}
+
+template <uint32_t T>
+void k_q4_moe_up_mul(sycl::queue & q, const WRef w, int D, int nff, const float * x,
+                     const int32_t * ids, int n_used, float * act) {
+    const size_t nsg = (size_t) n_used * nff;
+    const size_t groups = (nsg + RPG - 1) / RPG;
+    q.parallel_for(sycl::nd_range<1>(groups * WG, WG), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(SG)]] {
+        const auto sg = it.get_sub_group();
+        const size_t gid = it.get_group(0) * RPG + sg.get_group_id()[0];
+        if (gid >= nsg) return;
+        const int lane = (int) sg.get_local_id()[0];
+        const int k = (int) (gid / nff), r = (int) (gid % nff);
+        const int e = ids[k];
+        const q::Tabs tb;
+        const float ua = lane_dot<T>(row_of(w, (size_t) e * nff + r), D, x, x, 1 << 30, lane, tb);
+        const float uv = sycl::reduce_over_group(sg, ua, sycl::plus<float>());
+        if (lane == 0) act[(size_t) k * nff + r] *= uv;
     });
 }
 
@@ -1798,7 +1849,9 @@ Qwen4Engine::Qwen4Engine(sycl::queue & q, const GgufFile & file, int n_ctx, int 
             const size_t r = (size_t) w.ne[1];
             return r * (w.row_bytes + (w.aux ? w.aux_row_bytes : 0) + (w.aux2 ? w.aux2_row_bytes : 0)) + 1024;
         };
-        max_exp_pair = std::max(max_exp_pair, one_e(model_->layers[il].gate_up) + one_e(model_->layers[il].down));
+        const auto & L = model_->layers[il];
+        const size_t gu_e = L.gate_up.ok() ? one_e(L.gate_up) : (one_e(L.gate_exp) + one_e(L.up_exp));
+        max_exp_pair = std::max(max_exp_pair, gu_e + one_e(L.down));
     }
     if (max_exp_pair > 0) {
         stage_slice_e_ = 16;
@@ -2114,9 +2167,18 @@ void Qwen4Engine::run_moe(int il, int ntok, const float * cur_in, float * out_bu
         };
         if (!model_->offloaded[il]) {
             launch_shexp_1tok();
-            dispatch_q4_mm(L.gate_up.ktype, [&](auto tag) {
-                k_q4_moe_gate_up_swiglu<tag.value>(q_, wref(L.gate_up), D, nff, x_cur, d_exp_ids_, n_used, d_moe_act_f_);
-            });
+            if (L.gate_up.ok()) {
+                dispatch_q4_mm(L.gate_up.ktype, [&](auto tag) {
+                    k_q4_moe_gate_up_swiglu<tag.value>(q_, wref(L.gate_up), D, nff, x_cur, d_exp_ids_, n_used, d_moe_act_f_);
+                });
+            } else {
+                dispatch_q4_mm(L.gate_exp.ktype, [&](auto tag) {
+                    k_q4_moe_gate_silu<tag.value>(q_, wref(L.gate_exp), D, nff, x_cur, d_exp_ids_, n_used, d_moe_act_f_);
+                });
+                dispatch_q4_mm(L.up_exp.ktype, [&](auto tag) {
+                    k_q4_moe_up_mul<tag.value>(q_, wref(L.up_exp), D, nff, x_cur, d_exp_ids_, n_used, d_moe_act_f_);
+                });
+            }
             dispatch_q4_mm(L.down.ktype, [&](auto tag) {
                 k_q4_moe_down_sum<tag.value>(q_, wref(L.down), nff, D, d_moe_act_f_, d_exp_ids_, d_exp_wts_, n_used, y_out);
             });
@@ -2128,7 +2190,11 @@ void Qwen4Engine::run_moe(int il, int ntok, const float * cur_in, float * out_bu
             sycl::event ev_d2h = q_.memcpy(h_moe_wts_, d_exp_wts_, (size_t) n_used * sizeof(float));
             launch_shexp_1tok();
             ev_d2h.wait();
-            cpu_experts_.run_swiglu(L.gate_up, L.down, h_moe_x_, h_moe_ids_, h_moe_wts_, n_used, nff, D, h_moe_y_);
+            if (L.gate_up.ok()) {
+                cpu_experts_.run_swiglu(L.gate_up, L.down, h_moe_x_, h_moe_ids_, h_moe_wts_, n_used, nff, D, h_moe_y_);
+            } else {
+                cpu_experts_.run_swiglu_split(L.gate_exp, L.up_exp, L.down, h_moe_x_, h_moe_ids_, h_moe_wts_, n_used, nff, D, h_moe_y_);
+            }
             q_.memcpy(y_out, h_moe_y_, (size_t) D * sizeof(float));
         }
         k_q4_shexp_gate_hc_combine(q_, x_cur, (const float *) L.gate_inp_shexp.p, d_shexp_out_, y_out,
@@ -2140,11 +2206,24 @@ void Qwen4Engine::run_moe(int il, int ntok, const float * cur_in, float * out_bu
         q_.fill(y_out, 0.0f, (size_t) ntok * D);
         const int max_tiles = n_pairs / QGT + n_exp + 4;
         if (!model_->offloaded[il]) {
-            dispatch_q4_mm(L.gate_up.ktype, [&](auto tag) {
-                k_q4_gxmm<tag.value, QGX_SWIGLU, float>(q_, wref(L.gate_up), D, 2 * nff, x_cur, D, n_used,
-                                                        d_pairs_, d_tiles_, max_tiles, nullptr,
-                                                        nullptr, 0, d_moe_act_h_, nff, n_used, nullptr, 0, n_exp);
-            });
+            if (L.gate_up.ok()) {
+                dispatch_q4_mm(L.gate_up.ktype, [&](auto tag) {
+                    k_q4_gxmm<tag.value, QGX_SWIGLU, float>(q_, wref(L.gate_up), D, 2 * nff, x_cur, D, n_used,
+                                                            d_pairs_, d_tiles_, max_tiles, nullptr,
+                                                            nullptr, 0, d_moe_act_h_, nff, n_used, nullptr, 0, n_exp);
+                });
+            } else {
+                dispatch_q4_mm(L.gate_exp.ktype, [&](auto tag) {
+                    k_q4_gxmm<tag.value, QGX_SILU, float>(q_, wref(L.gate_exp), D, nff, x_cur, D, n_used,
+                                                          d_pairs_, d_tiles_, max_tiles, nullptr,
+                                                          nullptr, 0, d_moe_act_h_, nff, n_used, nullptr, 0, n_exp);
+                });
+                dispatch_q4_mm(L.up_exp.ktype, [&](auto tag) {
+                    k_q4_gxmm<tag.value, QGX_MUL, float>(q_, wref(L.up_exp), D, nff, x_cur, D, n_used,
+                                                         d_pairs_, d_tiles_, max_tiles, nullptr,
+                                                         nullptr, 0, d_moe_act_h_, nff, n_used, nullptr, 0, n_exp);
+                });
+            }
             dispatch_q4_mm(L.down.ktype, [&](auto tag) {
                 k_q4_gxmm<tag.value, QGX_ADD, sycl::half>(q_, wref(L.down), nff, D, d_moe_act_h_, nff, 1,
                                                           d_pairs_, d_tiles_, max_tiles, d_exp_wts_,
@@ -2188,7 +2267,13 @@ void Qwen4Engine::run_moe(int il, int ntok, const float * cur_in, float * out_bu
                 const int cnt = std::min(stage_slice_e_, n_exp - e0);
                 const int e1 = e0 + cnt;
                 size_t off = 0;
-                const WRef w_gu = pack_slice(L.gate_up, e0, cnt, h_moe_stage_[buf], d_moe_stage_[buf], off);
+                WRef w_gu{}, w_g{}, w_u{};
+                if (L.gate_up.ok()) {
+                    w_gu = pack_slice(L.gate_up, e0, cnt, h_moe_stage_[buf], d_moe_stage_[buf], off);
+                } else {
+                    w_g = pack_slice(L.gate_exp, e0, cnt, h_moe_stage_[buf], d_moe_stage_[buf], off);
+                    w_u = pack_slice(L.up_exp, e0, cnt, h_moe_stage_[buf], d_moe_stage_[buf], off);
+                }
                 const WRef w_dn = pack_slice(L.down, e0, cnt, h_moe_stage_[buf], d_moe_stage_[buf], off);
                 if (use_bcs) {
                     sycl::event ev_bcs = bcs_->copy_raw_async(d_moe_stage_[buf], h_moe_stage_[buf], off, nullptr);
@@ -2197,11 +2282,24 @@ void Qwen4Engine::run_moe(int il, int ntok, const float * cur_in, float * out_bu
                     q_.memcpy(d_moe_stage_[buf], h_moe_stage_[buf], off);
                 }
                 const int slice_max_tiles = std::min(max_tiles, n_pairs / QGT + cnt + 2);
-                dispatch_q4_moe_prefill(L.gate_up.ktype, [&](auto tag) {
-                    k_q4_gxmm<tag.value, QGX_SWIGLU, float>(q_, w_gu, D, 2 * nff, x_cur, D, n_used,
-                                                            d_pairs_, d_tiles_, slice_max_tiles, nullptr,
-                                                            nullptr, 0, d_moe_act_h_, nff, n_used, d_tile_off_, e0, e1);
-                });
+                if (L.gate_up.ok()) {
+                    dispatch_q4_moe_prefill(L.gate_up.ktype, [&](auto tag) {
+                        k_q4_gxmm<tag.value, QGX_SWIGLU, float>(q_, w_gu, D, 2 * nff, x_cur, D, n_used,
+                                                                d_pairs_, d_tiles_, slice_max_tiles, nullptr,
+                                                                nullptr, 0, d_moe_act_h_, nff, n_used, d_tile_off_, e0, e1);
+                    });
+                } else {
+                    dispatch_q4_moe_prefill(L.gate_exp.ktype, [&](auto tag) {
+                        k_q4_gxmm<tag.value, QGX_SILU, float>(q_, w_g, D, nff, x_cur, D, n_used,
+                                                              d_pairs_, d_tiles_, slice_max_tiles, nullptr,
+                                                              nullptr, 0, d_moe_act_h_, nff, n_used, d_tile_off_, e0, e1);
+                    });
+                    dispatch_q4_moe_prefill(L.up_exp.ktype, [&](auto tag) {
+                        k_q4_gxmm<tag.value, QGX_MUL, float>(q_, w_u, D, nff, x_cur, D, n_used,
+                                                             d_pairs_, d_tiles_, slice_max_tiles, nullptr,
+                                                             nullptr, 0, d_moe_act_h_, nff, n_used, d_tile_off_, e0, e1);
+                    });
+                }
                 dispatch_q4_moe_prefill(L.down.ktype, [&](auto tag) {
                     ev_comp[buf] = k_q4_gxmm<tag.value, QGX_ADD, sycl::half>(q_, w_dn, nff, D, d_moe_act_h_, nff, 1,
                                                                              d_pairs_, d_tiles_, slice_max_tiles, d_exp_wts_,

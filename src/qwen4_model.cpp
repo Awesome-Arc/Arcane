@@ -252,22 +252,34 @@ W load_one(sycl::queue & q, const GgufFile & f, const std::string & name, bool r
 }
 
 // Merge separate blk.L.ffn_gate_exps [D, n_ff, E] and blk.L.ffn_up_exps [D, n_ff, E] into one
-// interleaved repacked gate_up [D, 2*n_ff, E] where each expert e has [gate rows 0..n_ff-1 ; up rows 0..n_ff-1].
-W load_merged_gate_up(sycl::queue & q, const GgufFile & f, int il, bool host_pageable,
-                      std::vector<void *> & dev_allocs, std::vector<void *> & host_allocs,
-                      uint64_t & gpu_bytes, uint64_t & host_bytes) {
+// interleaved gate_up [D, 2*n_ff, E] when both share the same ggml type; otherwise load them
+// separately into L.gate_exp and L.up_exp so mixed-quant GGUFs (e.g. Q4_K + Q5_K) work natively.
+void load_layer_gate_up(sycl::queue & q, const GgufFile & f, int il, bool host_pageable, Qwen4LayerW & L,
+                        std::vector<void *> & dev_allocs, std::vector<void *> & host_allocs,
+                        uint64_t & gpu_bytes, uint64_t & host_bytes) {
     const std::string p = "blk." + std::to_string(il) + ".";
     const bool keep_raw = host_pageable;
     if (const GgufTensor * tgu = f.tensor(p + "ffn_gate_up_exps.weight")) {
         const bool is_k = (tgu->type == q::Q4_K || tgu->type == q::Q5_K || tgu->type == q::Q6_K);
-        return load_one(q, f, p + "ffn_gate_up_exps.weight", true, !(keep_raw && is_k), host_pageable, false,
-                        dev_allocs, host_allocs, gpu_bytes, host_bytes);
+        L.gate_up = load_one(q, f, p + "ffn_gate_up_exps.weight", true, !(keep_raw && is_k), host_pageable, false,
+                             dev_allocs, host_allocs, gpu_bytes, host_bytes);
+        return;
     }
     const GgufTensor * tg = f.tensor(p + "ffn_gate_exps.weight");
     const GgufTensor * tu = f.tensor(p + "ffn_up_exps.weight");
     if (!tg || !tu) throw std::runtime_error("qwen4: missing gate/up expert tensors for layer " + std::to_string(il));
-    if (tg->type != tu->type || tg->ne[0] != tu->ne[0] || tg->ne[1] != tu->ne[1] || tg->ne[2] != tu->ne[2])
-        throw std::runtime_error("qwen4: gate/up expert shape or type mismatch for layer " + std::to_string(il));
+    if (tg->ne[0] != tu->ne[0] || tg->ne[1] != tu->ne[1] || tg->ne[2] != tu->ne[2])
+        throw std::runtime_error("qwen4: gate/up expert shape mismatch for layer " + std::to_string(il));
+
+    if (tg->type != tu->type) {
+        const bool raw_g = keep_raw && (tg->type == q::Q4_K || tg->type == q::Q5_K || tg->type == q::Q6_K);
+        const bool raw_u = keep_raw && (tu->type == q::Q4_K || tu->type == q::Q5_K || tu->type == q::Q6_K);
+        L.gate_exp = load_one(q, f, p + "ffn_gate_exps.weight", true, !raw_g, host_pageable, false,
+                              dev_allocs, host_allocs, gpu_bytes, host_bytes);
+        L.up_exp = load_one(q, f, p + "ffn_up_exps.weight", true, !raw_u, host_pageable, false,
+                            dev_allocs, host_allocs, gpu_bytes, host_bytes);
+        return;
+    }
 
     const int64_t cols = tg->ne[0], nff = tg->ne[1], ne = tg->ne[2];
     const int64_t rows = 2 * nff * ne;
@@ -338,7 +350,7 @@ W load_merged_gate_up(sycl::queue & q, const GgufFile & f, int il, bool host_pag
     w.aux_row_bytes = pb.arow;
     w.aux2 = pb.a2b ? dst + pb.vb + pb.ab : nullptr;
     w.aux2_row_bytes = pb.a2row;
-    return w;
+    L.gate_up = w;
 }
 
 size_t packed_layer_moe_bytes(const GgufFile & f, int il) {
@@ -567,7 +579,7 @@ Qwen4Model::Qwen4Model(sycl::queue & q, const GgufFile & f, int n_ctx, int kv_bi
     for (int il = 0; il < hp.n_layer; ++il) {
         const std::string p = "blk." + std::to_string(il) + ".";
         const bool host_p = offloaded[il];
-        layers[il].gate_up = load_merged_gate_up(q_, f, il, host_p, dev_allocs_, host_allocs_, gpu_weight_bytes, host_weight_bytes);
+        load_layer_gate_up(q_, f, il, host_p, layers[il], dev_allocs_, host_allocs_, gpu_weight_bytes, host_weight_bytes);
         const GgufTensor * tdn = f.tensor(p + "ffn_down_exps.weight");
         const bool raw_dn = host_p && tdn && (tdn->type == q::Q4_K || tdn->type == q::Q5_K || tdn->type == q::Q6_K);
         layers[il].down = load_one(q_, f, p + "ffn_down_exps.weight", true, !raw_dn, host_p, false,

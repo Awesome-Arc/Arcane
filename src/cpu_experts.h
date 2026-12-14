@@ -32,6 +32,10 @@ public:
     void run_swiglu(const W & gate_up, const W & down, const float * x, const int32_t * ids, const float * wts,
                     int n_used, int n_ff, int D, float * y);
 
+    // Qwen4 MoE with separate per-tensor gate and up dtypes ([D, n_ff, E] each)
+    void run_swiglu_split(const W & gate, const W & up, const W & down, const float * x, const int32_t * ids,
+                          const float * wts, int n_used, int n_ff, int D, float * y);
+
     int threads() const { return (int) workers_.size() + 1; }
     void parallel_run(int n, const std::function<void(int, int)> & fn) { parallel(n, fn); }
 

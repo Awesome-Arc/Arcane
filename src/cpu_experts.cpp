@@ -857,6 +857,57 @@ void gate_up_range_q8k_avx512(const uint8_t * base_p, size_t rb, int nb, int row
 
 template <uint32_t T>
 __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vnni")))
+void gate_silu_range_q8k_avx512(const uint8_t * base_p, size_t rb, int nb, int nff,
+                                const int32_t * ids, const BlockQ8K * xk, float * act, int b, int e) {
+    int r = b;
+    while (r < e) {
+        const int k = r / nff, ex = ids[k], seg_end = std::min(e, (k + 1) * nff);
+        if (ex < 0) {
+            for (int j = r; j < seg_end; ++j) act[j] = 0.0f;
+            r = seg_end;
+            continue;
+        }
+        const size_t r0 = (size_t) ex * nff;
+        const uint8_t * gp = base_p + (r0 + (r - k * nff)) * rb;
+        for (int j = r; j < seg_end; ++j, gp += rb) {
+            _mm_prefetch((const char *) (gp + 2 * rb), _MM_HINT_T0);
+            float gg;
+            if constexpr (T == q::Q4_K) gg = dot_q4k_q8k_avx512(gp, nb, xk);
+            else if constexpr (T == q::Q5_K) gg = dot_q5k_q8k_avx512(gp, nb, xk);
+            else gg = dot_q6k_q8k_avx512(gp, nb, xk);
+            act[j] = gg * sigmoid(gg);
+        }
+        r = seg_end;
+    }
+}
+
+template <uint32_t T>
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vnni")))
+void up_mul_range_q8k_avx512(const uint8_t * base_p, size_t rb, int nb, int nff,
+                             const int32_t * ids, const BlockQ8K * xk, float * act, int b, int e) {
+    int r = b;
+    while (r < e) {
+        const int k = r / nff, ex = ids[k], seg_end = std::min(e, (k + 1) * nff);
+        if (ex < 0) {
+            r = seg_end;
+            continue;
+        }
+        const size_t r0 = (size_t) ex * nff;
+        const uint8_t * up = base_p + (r0 + (r - k * nff)) * rb;
+        for (int j = r; j < seg_end; ++j, up += rb) {
+            _mm_prefetch((const char *) (up + 2 * rb), _MM_HINT_T0);
+            float uu;
+            if constexpr (T == q::Q4_K) uu = dot_q4k_q8k_avx512(up, nb, xk);
+            else if constexpr (T == q::Q5_K) uu = dot_q5k_q8k_avx512(up, nb, xk);
+            else uu = dot_q6k_q8k_avx512(up, nb, xk);
+            act[j] *= uu;
+        }
+        r = seg_end;
+    }
+}
+
+template <uint32_t T>
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx512vnni")))
 void down_range_q8k_avx512(const uint8_t * base_p, size_t rb, int nb, int nu, int D,
                            const int32_t * ids, const float * wts, const BlockQ8K * ak, float * y, int b, int e) {
     for (int i = b; i < e; ++i) y[i] = 0.0f;
@@ -1094,6 +1145,133 @@ void CpuExperts::run_swiglu(const W & gu, const W & dn, const float * x, const i
         quantize_with_sum(act_.data() + (size_t) k * nff, dcols, aq_.data() + (size_t) k * dcols,
                           ad_.data() + (size_t) k * dcols / 32, as_.data() + (size_t) k * dcols / 32);
     // Stream one expert contiguously across [b, e) before moving to next expert (100% L1/L2 prefetch friendly!)
+    parallel(D, [&](int b, int e) {
+        for (int i = b; i < e; ++i) y[i] = 0.0f;
+        for (int k = 0; k < nu; ++k) {
+            const int ex = ids[k];
+            if (ex < 0) continue;
+            const float w = wts[k];
+            const int8_t * aq = aq_.data() + (size_t) k * dcols;
+            const float * ad = ad_.data() + (size_t) k * dcols / 32;
+            const float * as = as_.data() + (size_t) k * dcols / 32;
+            const size_t base = (size_t) ex * D;
+            for (int i = b; i < e; ++i) y[i] += ddot(dn, base + i, dcols, aq, ad, as) * w;
+        }
+    });
+}
+
+void CpuExperts::run_swiglu_split(const W & gate, const W & up, const W & dn, const float * x, const int32_t * ids,
+                                  const float * wts, int nu, int nff, int D, float * y) {
+    const int gcols = (int) gate.ne[0], dcols = (int) dn.ne[0];
+    if (is_raw_kquant(gate.ktype) && is_raw_kquant(up.ktype) && is_raw_kquant(dn.ktype)) {
+        const int gnb = gcols / 256, dnb = dcols / 256;
+        xk_buf_.resize((size_t) gnb * sizeof(BlockQ8K));
+        BlockQ8K * xk = reinterpret_cast<BlockQ8K *>(xk_buf_.data());
+        quantize_q8_K(x, gcols, xk, avx512_vnni_);
+        act_.resize((size_t) nu * nff);
+
+        const int gu_chunk = std::max(32, (nu * nff) / (threads() * 4));
+        if (avx512_vnni_) {
+            parallel(nu * nff, [&](int b, int e) {
+                if (gate.ktype == q::Q4_K) gate_silu_range_q8k_avx512<q::Q4_K>(gate.p, gate.row_bytes, gnb, nff, ids, xk, act_.data(), b, e);
+                else if (gate.ktype == q::Q5_K) gate_silu_range_q8k_avx512<q::Q5_K>(gate.p, gate.row_bytes, gnb, nff, ids, xk, act_.data(), b, e);
+                else gate_silu_range_q8k_avx512<q::Q6_K>(gate.p, gate.row_bytes, gnb, nff, ids, xk, act_.data(), b, e);
+
+                if (up.ktype == q::Q4_K) up_mul_range_q8k_avx512<q::Q4_K>(up.p, up.row_bytes, gnb, nff, ids, xk, act_.data(), b, e);
+                else if (up.ktype == q::Q5_K) up_mul_range_q8k_avx512<q::Q5_K>(up.p, up.row_bytes, gnb, nff, ids, xk, act_.data(), b, e);
+                else up_mul_range_q8k_avx512<q::Q6_K>(up.p, up.row_bytes, gnb, nff, ids, xk, act_.data(), b, e);
+            }, gu_chunk);
+        } else {
+            const DotQ8KFn gdot = pick_q8k_fallback(gate.ktype, avx2_);
+            const DotQ8KFn udot = pick_q8k_fallback(up.ktype, avx2_);
+            parallel(nu * nff, [&](int b, int e) {
+                int r = b;
+                while (r < e) {
+                    const int k = r / nff, ex = ids[k], seg_end = std::min(e, (k + 1) * nff);
+                    if (ex < 0) {
+                        for (int j = r; j < seg_end; ++j) act_[j] = 0.0f;
+                        r = seg_end;
+                        continue;
+                    }
+                    const size_t r0 = (size_t) ex * nff;
+                    for (int j = r; j < seg_end; ++j) {
+                        const float gg = gdot(gate.p + (r0 + (j - k * nff)) * gate.row_bytes, gnb, xk);
+                        act_[j] = gg * sigmoid(gg);
+                    }
+                    for (int j = r; j < seg_end; ++j) {
+                        act_[j] *= udot(up.p + (r0 + (j - k * nff)) * up.row_bytes, gnb, xk);
+                    }
+                    r = seg_end;
+                }
+            }, gu_chunk);
+        }
+
+        ak_buf_.resize((size_t) nu * dnb * sizeof(BlockQ8K));
+        BlockQ8K * ak = reinterpret_cast<BlockQ8K *>(ak_buf_.data());
+        for (int k = 0; k < nu; ++k) quantize_q8_K(act_.data() + (size_t) k * nff, dcols, ak + (size_t) k * dnb, avx512_vnni_);
+
+        const int dn_chunk = std::max(32, D / (threads() * 2));
+        if (avx512_vnni_) {
+            parallel(D, [&](int b, int e) {
+                if (dn.ktype == q::Q4_K) down_range_q8k_avx512<q::Q4_K>(dn.p, dn.row_bytes, dnb, nu, D, ids, wts, ak, y, b, e);
+                else if (dn.ktype == q::Q5_K) down_range_q8k_avx512<q::Q5_K>(dn.p, dn.row_bytes, dnb, nu, D, ids, wts, ak, y, b, e);
+                else down_range_q8k_avx512<q::Q6_K>(dn.p, dn.row_bytes, dnb, nu, D, ids, wts, ak, y, b, e);
+            }, dn_chunk);
+        } else {
+            const DotQ8KFn ddot = pick_q8k_fallback(dn.ktype, avx2_);
+            parallel(D, [&](int b, int e) {
+                for (int i = b; i < e; ++i) y[i] = 0.0f;
+                for (int k = 0; k < nu; ++k) {
+                    const int ex = ids[k];
+                    if (ex < 0) continue;
+                    const float w = wts[k];
+                    const BlockQ8K * akk = ak + (size_t) k * dnb;
+                    const size_t base = (size_t) ex * D;
+                    for (int i = b; i < e; ++i) y[i] += ddot(dn.p + (base + i) * dn.row_bytes, dnb, akk) * w;
+                }
+            }, dn_chunk);
+        }
+        return;
+    }
+
+    const DotSumFn gdot = pick_swiglu(gate.ktype, avx2_, avx512_vnni_);
+    const DotSumFn udot = pick_swiglu(up.ktype, avx2_, avx512_vnni_);
+    const DotSumFn ddot = pick_swiglu(dn.ktype, avx2_, avx512_vnni_);
+    xq_.resize(gcols);
+    xd_.resize(gcols / 32);
+    xs_.resize(gcols / 32);
+    quantize_with_sum(x, gcols, xq_.data(), xd_.data(), xs_.data());
+    act_.resize((size_t) nu * nff);
+    parallel(nu * nff, [&](int b, int e) {
+        int r = b;
+        while (r < e) {
+            const int k = r / nff;
+            const int ex = ids[k];
+            const int seg_end = std::min(e, (k + 1) * nff);
+            if (ex < 0) {
+                for (int j = r; j < seg_end; ++j) act_[j] = 0.0f;
+                r = seg_end;
+                continue;
+            }
+            const size_t r0 = (size_t) ex * nff;
+            for (int j = r; j < seg_end; ++j) {
+                const int i = j - k * nff;
+                const float gg = gdot(gate, r0 + i, gcols, xq_.data(), xd_.data(), xs_.data());
+                act_[j] = gg * sigmoid(gg);
+            }
+            for (int j = r; j < seg_end; ++j) {
+                const int i = j - k * nff;
+                act_[j] *= udot(up, r0 + i, gcols, xq_.data(), xd_.data(), xs_.data());
+            }
+            r = seg_end;
+        }
+    });
+    aq_.resize((size_t) nu * dcols);
+    ad_.resize((size_t) nu * dcols / 32);
+    as_.resize((size_t) nu * dcols / 32);
+    for (int k = 0; k < nu; ++k)
+        quantize_with_sum(act_.data() + (size_t) k * nff, dcols, aq_.data() + (size_t) k * dcols,
+                          ad_.data() + (size_t) k * dcols / 32, as_.data() + (size_t) k * dcols / 32);
     parallel(D, [&](int b, int e) {
         for (int i = b; i < e; ++i) y[i] = 0.0f;
         for (int k = 0; k < nu; ++k) {

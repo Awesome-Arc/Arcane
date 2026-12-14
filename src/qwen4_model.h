@@ -103,8 +103,9 @@ struct Qwen4LayerW {
     W attn_q_norm, attn_k_norm;
     W idx_q_proj, idx_k_proj, idx_q_norm, idx_k_norm;
 
-    // MoE + Shared Expert (gate_up is merged [D, 2*n_ff_exp, E] in repacked format!)
-    W gate_inp, gate_up, down;
+    // MoE + Shared Expert (gate_up is merged [D, 2*n_ff_exp, E] when gate/up share dtype;
+    // otherwise gate_exp and up_exp hold separate [D, n_ff_exp, E] tensors with per-tensor dtypes)
+    W gate_inp, gate_up, gate_exp, up_exp, down;
     W gate_inp_shexp, gate_shexp, up_shexp, down_shexp;
 };
 
